@@ -12,6 +12,13 @@ pub struct Source {
     pub path: PathBuf,
     pub files: usize,
     pub bytes: u64,
+    /// Title and author from the book's own `book.json`, when it has one.
+    ///
+    /// A source converted before profiles existed, or one assembled by hand, has
+    /// no profile — so this is absent rather than guessed. The slug is always
+    /// available as a fallback label.
+    pub title: Option<String>,
+    pub author: Option<String>,
 }
 
 /// One corpus: a curated group of sources sharing an index and a daemon.

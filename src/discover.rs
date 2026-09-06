@@ -60,15 +60,39 @@ fn scan_sources(dir: &Path) -> Result<Vec<Source>> {
         }
         let path = entry.path();
         let (files, bytes) = tree_size(&path);
+        let (title, author) = read_profile(&path);
         out.push(Source {
             slug: entry.file_name().to_string_lossy().into_owned(),
             path,
             files,
             bytes,
+            title,
+            author,
         });
     }
     out.sort_by(|a, b| a.slug.cmp(&b.slug));
     Ok(out)
+}
+
+/// Title and author out of a source's `book.json`.
+///
+/// Deliberately forgiving: a malformed or absent profile costs a nicer label, not
+/// a failed scan, so every error path here returns `(None, None)`.
+fn read_profile(dir: &Path) -> (Option<String>, Option<String>) {
+    let Ok(raw) = fs::read_to_string(dir.join("book.json")) else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    (field("title"), field("author"))
 }
 
 /// Recursive file count and byte total. Symlinks are not followed — a source is a
@@ -394,5 +418,55 @@ mod tests {
     #[test]
     fn zero_chunks_with_bm25_entries_is_mismatched() {
         assert_eq!(corpus_with(Some(0), Some(5)).bm25_health(), Bm25Health::Mismatched);
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("books-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_profile_supplies_the_books_title_and_author() {
+        let d = scratch("profile");
+        fs::write(
+            d.join("book.json"),
+            r#"{"slug":"nes-book","title":"Classic Game Programming on the NES","author":"Tony Cruise"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_profile(&d),
+            (
+                Some("Classic Game Programming on the NES".into()),
+                Some("Tony Cruise".into())
+            )
+        );
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_source_with_no_profile_is_not_an_error() {
+        // Sources predate profiles, and one can be assembled by hand. Losing a
+        // nicer label is acceptable; failing the whole scan is not.
+        let d = scratch("noprofile");
+        assert_eq!(read_profile(&d), (None, None));
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_broken_profile_is_not_an_error_either() {
+        let d = scratch("badprofile");
+        fs::write(d.join("book.json"), "{ this is not json").unwrap();
+        assert_eq!(read_profile(&d), (None, None));
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn an_empty_title_counts_as_absent() {
+        let d = scratch("emptytitle");
+        fs::write(d.join("book.json"), r#"{"title":"   ","author":"Someone"}"#).unwrap();
+        assert_eq!(read_profile(&d), (None, Some("Someone".into())));
+        fs::remove_dir_all(&d).ok();
     }
 }

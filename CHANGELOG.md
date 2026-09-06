@@ -7,6 +7,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `books catalog` lists every indexed book with the `category` that addresses it
+  in a search, the corpus serving it and whether it is searchable at all. A book
+  belonging to no corpus is reported as such rather than silently listed, since
+  the category filter is applied by a corpus daemon and a source outside one
+  cannot be reached.
+- `books catalog --json` emits the same inventory as JSON, so a script or a skill
+  can name a book without reimplementing the on-disk layout and going stale when
+  it changes.
+- A source now carries the `title` and `author` from its own `book.json`. A
+  source with no profile, or a malformed one, keeps its slug as a label instead
+  of failing the scan.
+
 ### Known issues
 
 - A figure's labels can be spliced into the prose that wraps around it. Font

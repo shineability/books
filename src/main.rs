@@ -27,6 +27,7 @@ fn main() -> Result<()> {
         "--list" | "-l" => list(),
         "sync" => sync_cmd(std::env::args().nth(2)),
         "add" => add_cmd(),
+        "catalog" => catalog_cmd(),
         "serve" => daemon_cmd('s', "serve", Duration::from_secs(600)),
         "stop" => daemon_cmd('x', "stop", Duration::from_secs(60)),
         "restart" => daemon_cmd('R', "restart", Duration::from_secs(600)),
@@ -97,6 +98,8 @@ USAGE
   books add <book.pdf> [--corpus <name>] [--yes]
                           convert a PDF, enrol it and reindex. Prints the
                           profile it measured and asks before writing.
+  books catalog [--json]  list every indexed book with its category, for
+                          scripts and for the /books-link skill
   books --list            print sources, corpora and index health
   books --render WxH [keys] [settle-secs]
                           draw one frame to stdout, for checking the layout
@@ -105,6 +108,72 @@ USAGE
 
 Override the root with BOOKS_ROOT for testing."
     );
+}
+
+/// List every indexed book with the category that addresses it.
+///
+/// Exists so that a caller which needs to *name* a book — a skill wiring books
+/// into a project, a script — has one place to ask, rather than reimplementing
+/// the on-disk layout and going stale when it changes.
+fn catalog_cmd() -> Result<()> {
+    let json = std::env::args().any(|a| a == "--json");
+    let root = discover::books_root();
+    let library = discover::scan(&root)?;
+
+    // A book is addressable only through a corpus: the category filter is applied
+    // by a corpus daemon, so a source belonging to none cannot be searched at all.
+    let corpus_of = |slug: &str| {
+        library
+            .corpora
+            .iter()
+            .find(|c| c.sources.iter().any(|s| s == slug))
+    };
+
+    if json {
+        let books: Vec<_> = library
+            .sources
+            .iter()
+            .map(|s| {
+                let c = corpus_of(&s.slug);
+                serde_json::json!({
+                    "category": s.slug,
+                    "title": s.title.clone().unwrap_or_else(|| s.slug.clone()),
+                    "author": s.author,
+                    "corpus": c.map(|c| c.name.clone()),
+                    "port": c.map(|c| c.port),
+                    "searchable": c.is_some(),
+                    "files": s.files,
+                    "bytes": s.bytes,
+                })
+            })
+            .collect();
+        println!(
+            "{:#}",
+            serde_json::json!({ "root": root.to_string_lossy(), "books": books })
+        );
+        return Ok(());
+    }
+
+    if library.sources.is_empty() {
+        println!("no books under {}", root.join("sources").display());
+        return Ok(());
+    }
+    for s in &library.sources {
+        let c = corpus_of(&s.slug);
+        println!(
+            "  {:<34}  {}",
+            s.slug,
+            s.title.as_deref().unwrap_or("(no title in book.json)")
+        );
+        match c {
+            Some(c) => println!("  {:<34}  corpus {} on :{}", "", c.name, c.port),
+            None => println!(
+                "  {:<34}  not in any corpus — not searchable",
+                ""
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Convert a PDF into a source, enrol it in a corpus and reindex.
