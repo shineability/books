@@ -64,8 +64,11 @@ impl Job {
     pub fn reindex(corpus: &str, port: u16, kind: Kind) -> Self {
         let (tx, rx) = channel();
         let name = corpus.to_string();
+        let ticks = tx.clone();
         thread::spawn(move || {
-            let update = match run_reindex(port, kind, &tx) {
+            let update = match reindex_blocking(port, kind, &|p| {
+                let _ = ticks.send(Update::Tick(p.clone()));
+            }) {
                 Ok(summary) => Update::Done(summary),
                 Err(e) => Update::Failed(format!("{e:#}")),
             };
@@ -114,12 +117,19 @@ impl Job {
     }
 }
 
-fn run_reindex(port: u16, kind: Kind, tx: &std::sync::mpsc::Sender<Update>) -> Result<String> {
+/// Ask a corpus daemon to reindex and block until it finishes, reporting each
+/// poll to `on_progress`.
+///
+/// The sink is a callback rather than a channel so the one poll loop serves both
+/// front ends: the screen passes a closure that posts to its channel, the CLI one
+/// that prints a line. A second copy of this loop would be a second thing to keep
+/// correct against a server whose status shape is not documented anywhere.
+pub fn reindex_blocking(port: u16, kind: Kind, on_progress: &dyn Fn(&Progress)) -> Result<String> {
     let client = Client::connect(port)?;
-    let _ = tx.send(Update::Tick(Progress {
+    on_progress(&Progress {
         phase: "asking the daemon to start".into(),
         ..Default::default()
-    }));
+    });
 
     let args = match kind {
         Kind::Smart => json!({ "force": true }),
@@ -147,7 +157,7 @@ fn run_reindex(port: u16, kind: Kind, tx: &std::sync::mpsc::Sender<Update>) -> R
             }
             return Ok(summarise(r.get("last_result")));
         }
-        let _ = tx.send(Update::Tick(parse_progress(r)));
+        on_progress(&parse_progress(r));
     }
 }
 

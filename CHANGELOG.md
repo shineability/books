@@ -20,9 +20,44 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A source now carries the `title` and `author` from its own `book.json`. A
   source with no profile, or a malformed one, keeps its slug as a label instead
   of failing the scan.
+- `books rebuild <corpus>` deletes a corpus's index and builds it again from
+  `documents/`. The corpus is down while it runs and every book in it is
+  re-embedded, but it is the only route that also rewrites what was baked into a
+  chunk when it was first indexed — the `category` it is filed under, and its
+  source path.
+- `books reindex <corpus> [--full]` asks a running daemon to reindex in place,
+  from the command line, printing progress until it finishes. This previously
+  existed only as a key in the interactive screen. Its help says to prefer
+  `rebuild`: see below.
+- `books serve` now reports documents on disk that the index has never seen, and
+  offers to clear the index so the daemon builds them in on the way up. A daemon
+  arms its file watcher for future changes and never looks at what is already
+  there, so the sequence that avoids the watcher racing a sync — stop, add, serve
+  — used to leave a new book converted, mirrored and invisible to every search.
+  The offer is a prompt rather than an assumption, because accepting it takes the
+  corpus down for minutes; a run with no terminal declines and serves what exists.
+
+### Fixed
+
+- `books add` now registers the new book in the corpus's `category_mappings`.
+  Being listed in `sources.txt` gets a book indexed but not *addressable*: the
+  daemon rejects a category it has no mapping for and files those chunks under
+  `general`. The first book added this way went in as 634 `general` chunks, was
+  refused by every scoped search, and was still reported `searchable: true` by
+  `books catalog` — the field `/books-link` writes into a project's CLAUDE.md.
+- `books add` rebuilds the corpus index, instead of closing with
+  `now run: books restart`. A restart indexes nothing, so that advice produced a
+  book that had been converted and mirrored but never entered the index.
 
 ### Known issues
 
+- Reindexing in place fails on this stack. A forced pass over 38 files indexed 1
+  and errored on the other 37, ending in `(code: 26) file is not a database` and
+  a daemon that answered every search with nothing until it was restarted. The
+  stored data was never harmed — integrity check clean, all 1341 chunks present —
+  only the live connection. `books rebuild` is the supported route, and is what
+  `books add` and `books serve` use; `books reindex` is kept for the day the
+  underlying bug is fixed.
 - A figure's labels can be spliced into the prose that wraps around it. Font
   measurement cannot tell a diagram label from a paragraph; separating them needs
   layout analysis. Rare in practice — one occurrence across a 320-page book — and

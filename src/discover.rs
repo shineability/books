@@ -199,6 +199,91 @@ fn chunk_count(db: &Path) -> Option<usize> {
         .map(|n| n as usize)
 }
 
+/// Markdown files sitting in a corpus's `documents/` that its index has never
+/// seen, as paths relative to `documents/`.
+///
+/// This exists because a corpus daemon only ever *watches* for changes. Files
+/// copied in while it was stopped are invisible to it: it starts, arms the
+/// watcher for the future, and never looks at what is already there. So
+/// `stop → add → serve` — the sequence that avoids the watcher racing a sync —
+/// leaves a new book on disk, mirrored, and completely unindexed.
+///
+/// Compared relative rather than absolute on purpose. The index stores the
+/// absolute path baked in at ingest time, so renaming a corpus directory would
+/// otherwise make every file on disk look new — which is precisely what turned a
+/// rename of `corpora/nes` into `corpora/library` into an attempted re-index of
+/// all 39 files.
+///
+/// An absent database returns nothing rather than everything: a corpus that has
+/// never been indexed is the first-build case, which `serve` already handles.
+pub fn unindexed_documents(corpus_dir: &Path) -> Vec<String> {
+    let documents = corpus_dir.join("documents");
+    let db = corpus_dir.join("data/chroma_db/chroma.sqlite3");
+    let Some(indexed) = indexed_relpaths(&db) else {
+        return Vec::new();
+    };
+    let mut missing: Vec<String> = markdown_under(&documents, &documents)
+        .into_iter()
+        .filter(|p| !indexed.contains(p))
+        .collect();
+    missing.sort();
+    missing
+}
+
+/// Every `.md` file under `dir`, as a path relative to `base`.
+fn markdown_under(dir: &Path, base: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(markdown_under(&path, base));
+        } else if path.extension().is_some_and(|e| e == "md")
+            && let Ok(rel) = path.strip_prefix(base)
+        {
+            out.push(rel.to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+/// Source paths the live index knows, reduced to their part below `documents/`.
+///
+/// `None` when there is no readable database, which is not an error: see
+/// [`unindexed_documents`].
+fn indexed_relpaths(db: &Path) -> Option<std::collections::HashSet<String>> {
+    if !db.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()?;
+    let mut stmt = conn.prepare(INDEXED_SOURCES).ok()?;
+    let rows: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .filter_map(|abs| abs.split_once("/documents/").map(|(_, rel)| rel.to_string()))
+        .collect();
+    Some(rows)
+}
+
+/// Distinct `source` values in every collection that is not a staging area.
+const INDEXED_SOURCES: &str = r"
+    SELECT DISTINCT m.string_value
+      FROM embedding_metadata m
+      JOIN embeddings e ON e.id = m.id
+      JOIN segments s ON s.id = e.segment_id
+      JOIN collections c ON c.id = s.collection
+     WHERE m.key = 'source'
+       AND m.string_value IS NOT NULL
+       AND c.name NOT LIKE '%\_\_staging\_%' ESCAPE '\'
+";
+
 /// Rows in every collection that is not a rebuild staging area.
 ///
 /// The live collection is named by `search.collection_name` and defaults to
@@ -342,6 +427,88 @@ mod tests {
     #[test]
     fn no_chunk_count_without_a_database() {
         assert_eq!(chunk_count(Path::new("/nonexistent/chroma.sqlite3")), None);
+    }
+
+    /// Build a corpus directory holding `on_disk` markdown files, whose index
+    /// records `indexed` under the absolute prefix `recorded_under`.
+    fn indexed_corpus(tag: &str, on_disk: &[&str], indexed: &[&str], recorded_under: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("books-unindexed-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let documents = dir.join("documents");
+        for rel in on_disk {
+            let p = documents.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "# x\n").unwrap();
+        }
+        let db_dir = dir.join("data/chroma_db");
+        fs::create_dir_all(&db_dir).unwrap();
+        let conn = rusqlite::Connection::open(db_dir.join("chroma.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT);
+             CREATE TABLE segments (id TEXT PRIMARY KEY, collection TEXT);
+             CREATE TABLE embeddings (id INTEGER PRIMARY KEY, segment_id TEXT);
+             CREATE TABLE embedding_metadata (id INTEGER, key TEXT, string_value TEXT);
+             INSERT INTO collections VALUES ('c', 'knowledge_base');
+             INSERT INTO segments VALUES ('s', 'c');",
+        )
+        .unwrap();
+        for (i, rel) in indexed.iter().enumerate() {
+            let id = i as i64 + 1;
+            conn.execute("INSERT INTO embeddings (id, segment_id) VALUES (?1, 's')", [id])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO embedding_metadata VALUES (?1, 'source', ?2)",
+                rusqlite::params![id, format!("{recorded_under}/documents/{rel}")],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        dir
+    }
+
+    /// The failure this function exists for: a book converted and mirrored while
+    /// the daemon was stopped, which the watcher will never notice on its own.
+    #[test]
+    fn a_document_the_index_has_never_seen_is_reported() {
+        let dir = indexed_corpus(
+            "new",
+            &["nes-book/01.md", "ods/01.md", "ods/02.md"],
+            &["nes-book/01.md"],
+            "/Users/x/books/corpora/library",
+        );
+        assert_eq!(
+            unindexed_documents(&dir),
+            vec!["ods/01.md".to_string(), "ods/02.md".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The index stores the absolute path baked in at ingest time. Comparing those
+    /// directly would make every file look new the moment a corpus is renamed —
+    /// and then "catch up on what is missing" means re-embedding the whole corpus.
+    #[test]
+    fn a_renamed_corpus_does_not_make_every_file_look_new() {
+        let dir = indexed_corpus(
+            "renamed",
+            &["nes-book/01.md"],
+            &["nes-book/01.md"],
+            "/Users/x/books/corpora/nes",
+        );
+        assert!(unindexed_documents(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A corpus with no index at all is the first-build case, which `serve`
+    /// already handles. Reporting all of its files here would start a second
+    /// indexing pass on top of the one already running.
+    #[test]
+    fn a_corpus_that_was_never_indexed_reports_nothing() {
+        let dir = std::env::temp_dir().join(format!("books-noindex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("documents/ods")).unwrap();
+        fs::write(dir.join("documents/ods/01.md"), "# x\n").unwrap();
+        assert!(unindexed_documents(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

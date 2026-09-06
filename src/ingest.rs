@@ -203,6 +203,71 @@ fn parse_convert(stdout: &str, dir: PathBuf) -> Result<ConvertReport> {
 }
 
 /// Add a slug to a corpus's `sources.txt` if it is not already listed.
+/// Register `slug` as a category the daemon will accept, in `config.yaml`.
+///
+/// Being listed in `sources.txt` gets a book copied and indexed; it does not make
+/// it *addressable*. knowledge-rag validates `category` against
+/// `category_mappings` and rejects anything absent, and files chunks it cannot
+/// map under `general`. A book enrolled without this is therefore indexed,
+/// findable by an unscoped search, and refused by the scoped search that the
+/// whole category design exists to serve — which is exactly what happened to
+/// object-design-style-guide: 634 chunks tagged `general`, and
+/// `books catalog` reporting `searchable: true` over the top of it.
+///
+/// The mapping is `slug: slug`. A book is its own category; nothing else would
+/// let `/books-link` write a project's CLAUDE.md from the catalog alone.
+///
+/// Edited as text rather than round-tripped through a YAML serialiser, for the
+/// reason the corpus template exists: this file is meant to stay readable and
+/// diffable, comments and expansion groups included.
+pub fn register_category(corpus_dir: &Path, slug: &str) -> Result<bool> {
+    let path = corpus_dir.join("config.yaml");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+
+    let entry = format!("  {slug}: {slug}\n");
+    let mut out = String::with_capacity(text.len() + entry.len());
+    let (mut in_block, mut saw_block, mut written) = (false, false, false);
+
+    for line in text.lines() {
+        if in_block {
+            let body = line.trim_start();
+            let indented = line.starts_with(' ') || line.starts_with('\t');
+            if indented && !body.is_empty() {
+                if body.split(':').next().map(str::trim) == Some(slug) {
+                    return Ok(false);
+                }
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            // The block ended: a blank line, a comment at column 0, or the next
+            // key. Append here so the new entry stays inside it.
+            out.push_str(&entry);
+            written = true;
+            in_block = false;
+        }
+        if line.trim_end() == "category_mappings:" {
+            saw_block = true;
+            in_block = true;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    // The block ran to the end of the file, or there was none at all.
+    if in_block {
+        out.push_str(&entry);
+        written = true;
+    } else if !saw_block {
+        out.push_str(&format!("\ncategory_mappings:\n{entry}"));
+        written = true;
+    }
+
+    std::fs::write(&path, out).with_context(|| format!("writing {}", path.display()))?;
+    Ok(written)
+}
+
 pub fn enrol(corpus_dir: &Path, slug: &str) -> Result<bool> {
     let path = corpus_dir.join("sources.txt");
     let current = std::fs::read_to_string(&path).unwrap_or_default();
@@ -324,6 +389,76 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("sources.txt")).unwrap(),
             "nes-book\nods\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A corpus config, shaped like the real one: the mapping block is followed
+    /// by a comment and another key, and both have to survive.
+    fn config_dir(tag: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("books-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.yaml"), body).unwrap();
+        dir
+    }
+
+    const CONFIG: &str = "\
+server:
+  port: 8801
+
+category_mappings:
+  nes-book: nes-book
+
+# Expansion only affects keyword recall.
+query_expansion_groups:
+  - [\"ppu\", \"picture processing unit\"]
+";
+
+    #[test]
+    fn a_new_category_lands_inside_the_block() {
+        let dir = config_dir("cat1", CONFIG);
+        assert!(register_category(&dir, "ods").unwrap());
+        let out = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+        assert!(
+            out.contains("  nes-book: nes-book\n  ods: ods\n"),
+            "the new mapping must sit with the existing ones"
+        );
+        // Everything below the block has to survive: losing the expansion groups
+        // would quietly degrade keyword recall with nothing to show for it.
+        assert!(out.contains("query_expansion_groups:"), "later keys kept");
+        assert!(out.contains("# Expansion only affects"), "comments kept");
+        assert!(out.contains("port: 8801"), "earlier keys kept");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn registering_the_same_category_twice_changes_nothing() {
+        let dir = config_dir("cat2", CONFIG);
+        assert!(!register_category(&dir, "nes-book").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.yaml")).unwrap(),
+            CONFIG,
+            "an already-mapped category must not rewrite the file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_config_with_no_mapping_block_gains_one() {
+        let dir = config_dir("cat3", "server:\n  port: 8801\n");
+        assert!(register_category(&dir, "ods").unwrap());
+        let out = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+        assert!(out.contains("category_mappings:\n  ods: ods\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_mapping_block_at_the_end_of_the_file_still_gains_the_entry() {
+        let dir = config_dir("cat4", "category_mappings:\n  nes-book: nes-book\n");
+        assert!(register_category(&dir, "ods").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.yaml")).unwrap(),
+            "category_mappings:\n  nes-book: nes-book\n  ods: ods\n"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
