@@ -1,0 +1,398 @@
+//! Reads the knowledge base from disk.
+//!
+//! Everything here works with every daemon stopped: chunk counts come straight
+//! out of `chroma.sqlite3` and BM25 sizes out of the daemon log, so the tool is
+//! useful for inspection without starting anything.
+
+use crate::model::{Bm25Health, Corpus, DaemonState, Library, Source};
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The subset of a corpus `config.yaml` this tool reads. Unknown keys are ignored,
+/// so knowledge-rag can grow its config without breaking discovery.
+#[derive(Debug, Deserialize)]
+struct CorpusConfig {
+    #[serde(default)]
+    server: ServerSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ServerSection {
+    port: Option<u16>,
+}
+
+/// Default port knowledge-rag falls back to when `server.port` is absent (`config.py:757`).
+const DEFAULT_PORT: u16 = 8179;
+
+pub fn books_root() -> PathBuf {
+    std::env::var_os("BOOKS_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("books"))
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .expect("HOME is not set")
+}
+
+pub fn scan(root: &Path) -> Result<Library> {
+    let sources = scan_sources(&root.join("sources"))?;
+    let corpora = scan_corpora(&root.join("corpora"))?;
+    Ok(Library {
+        root: root.to_path_buf(),
+        sources,
+        corpora,
+    })
+}
+
+fn scan_sources(dir: &Path) -> Result<Vec<Source>> {
+    let mut out = Vec::new();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let (files, bytes) = tree_size(&path);
+        out.push(Source {
+            slug: entry.file_name().to_string_lossy().into_owned(),
+            path,
+            files,
+            bytes,
+        });
+    }
+    out.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(out)
+}
+
+/// Recursive file count and byte total. Symlinks are not followed — a source is a
+/// real directory by design, and following links would double-count a synced copy.
+fn tree_size(dir: &Path) -> (usize, u64) {
+    let mut files = 0;
+    let mut bytes = 0;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            let (f, b) = tree_size(&entry.path());
+            files += f;
+            bytes += b;
+        } else if ft.is_file() {
+            files += 1;
+            bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    (files, bytes)
+}
+
+fn scan_corpora(dir: &Path) -> Result<Vec<Corpus>> {
+    let mut out = Vec::new();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let cdir = entry.path();
+        if !cdir.join("config.yaml").is_file() {
+            continue; // not a corpus, just a directory
+        }
+        out.push(read_corpus(&cdir)?);
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+fn read_corpus(dir: &Path) -> Result<Corpus> {
+    let bm25 = last_bm25(&dir.join("daemon.log"));
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let raw = fs::read_to_string(dir.join("config.yaml"))
+        .with_context(|| format!("reading {}/config.yaml", dir.display()))?;
+    let cfg: CorpusConfig = serde_saphyr::from_str(&raw)
+        .with_context(|| format!("parsing {}/config.yaml", dir.display()))?;
+
+    Ok(Corpus {
+        port: cfg.server.port.unwrap_or(DEFAULT_PORT),
+        sources: read_sources_txt(&dir.join("sources.txt")),
+        chunks: chunk_count(&dir.join("data/chroma_db/chroma.sqlite3")),
+        index_bytes: tree_size(&dir.join("data")).1,
+        bm25: bm25.map(|(n, _)| n),
+        bm25_current: bm25.is_some_and(|(_, current)| current),
+        daemon: daemon_state(dir),
+        name,
+        dir: dir.to_path_buf(),
+    })
+}
+
+/// Source slugs, one per line. Blank lines and `#` comments are skipped.
+fn read_sources_txt(path: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Chunks in the live Chroma collection, read directly so no daemon is needed.
+///
+/// Scoped through `segments` to the collection, never a bare `COUNT(*)` over
+/// `embeddings`: a zero-downtime rebuild indexes into `<name>__staging_<epoch>`
+/// and only promotes it once validation passes. A rebuild that fails leaves that
+/// staging collection behind, and a DB-wide count then silently adds its rows to
+/// the live ones — which is exactly how a healthy 678-chunk index once read as
+/// 1082 with "bm25 mismatched" against it.
+///
+/// Returns `None` when the database is absent or unreadable rather than erroring:
+/// a corpus that has never been indexed is a normal state, not a failure.
+fn chunk_count(db: &Path) -> Option<usize> {
+    if !db.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()?;
+    conn.query_row(LIVE_CHUNKS, [], |r| r.get::<_, i64>(0))
+        .ok()
+        .map(|n| n as usize)
+}
+
+/// Rows in every collection that is not a rebuild staging area.
+///
+/// The live collection is named by `search.collection_name` and defaults to
+/// `knowledge_base`, so it is matched by exclusion rather than by name — that
+/// stays correct for a corpus that configures a different one.
+const LIVE_CHUNKS: &str = r"
+    SELECT COUNT(*)
+      FROM embeddings e
+      JOIN segments s ON s.id = e.segment_id
+      JOIN collections c ON c.id = s.collection
+     WHERE c.name NOT LIKE '%\_\_staging\_%' ESCAPE '\'
+";
+
+/// Size of the BM25 corpus, from the last `BM25 index built with N documents`
+/// line in the daemon log. This is the only place the server reports it.
+fn last_bm25(log: &Path) -> Option<(usize, bool)> {
+    parse_last_bm25(&fs::read_to_string(log).ok()?)
+}
+
+/// The last BM25 size in a log, and whether the running process wrote it.
+///
+/// Last, not first: a log accumulates across restarts. And a BM25 line older than
+/// the last `Loaded config from` — the first thing every process prints — belongs
+/// to a predecessor, because BM25 is not built until the first query arrives.
+fn parse_last_bm25(log: &str) -> Option<(usize, bool)> {
+    let mut count = None;
+    let mut started_since = false;
+    for line in log.lines() {
+        if line.contains("Loaded config from") {
+            started_since = true;
+        }
+        if let Some(rest) = line.split_once("BM25 index built with ")
+            && let Some(n) = rest.1.split_whitespace().next()?.parse::<usize>().ok()
+        {
+            count = Some(n);
+            started_since = false;
+        }
+    }
+    count.map(|n| (n, !started_since))
+}
+
+/// The daemon's state, preferring knowledge-rag's own lock file over the pidfile
+/// we write. The lock names the process that holds the port; our pidfile names
+/// whatever we launched, which is not always the same process.
+///
+/// The pidfile is still consulted, because a daemon that is still starting up has
+/// not written its lock yet.
+fn daemon_state(dir: &Path) -> DaemonState {
+    let pid = crate::daemon::serving_pid(dir)
+        .or_else(|| read_pid(&dir.join("daemon.pid")));
+    match pid {
+        Some(pid) if crate::daemon::alive(pid) => DaemonState::Running { pid },
+        Some(pid) => DaemonState::Stale { pid },
+        None => DaemonState::Stopped,
+    }
+}
+
+fn read_pid(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Human-readable byte size, for the `--list` output.
+pub fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "K", "M", "G"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{}{}", b, UNITS[0])
+    } else {
+        format!("{:.0}{}", v, UNITS[u])
+    }
+}
+
+pub fn health_label(h: Bm25Health) -> String {
+    match h {
+        Bm25Health::Ok => "ok".into(),
+        Bm25Health::Duplicated(n) => format!("DUPLICATED x{n}"),
+        Bm25Health::Mismatched => "mismatched".into(),
+        Bm25Health::Unknown => "-".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A log accumulates across restarts. The nes corpus really did log 1356 first
+    /// (the double-populate bug) and 678 after a restart fixed it; only the latter
+    /// describes the running process.
+    #[test]
+    fn takes_the_last_bm25_line_not_the_first() {
+        let log = "\
+[INFO] Loaded config from /x/config.yaml
+[INFO] Indexed 23 documents with 678 chunks
+[INFO] BM25 index built with 1356 documents
+[INFO] Uvicorn running on http://127.0.0.1:8801
+[INFO] BM25 index built with 678 documents
+";
+        assert_eq!(parse_last_bm25(log), Some((678, true)));
+    }
+
+    /// The shape a failed zero-downtime rebuild leaves behind: the live collection
+    /// intact and an abandoned staging collection beside it. A DB-wide `COUNT(*)`
+    /// answers 1082 here; only the live 678 is a real chunk count.
+    #[test]
+    fn ignores_an_abandoned_staging_collection() {
+        let dir = std::env::temp_dir().join(format!("kbchunks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chroma.sqlite3");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT);
+             CREATE TABLE segments (id TEXT PRIMARY KEY, collection TEXT);
+             CREATE TABLE embeddings (id INTEGER PRIMARY KEY, segment_id TEXT, embedding_id TEXT);
+             INSERT INTO collections VALUES ('c-live', 'knowledge_base'),
+                                            ('c-stage', 'knowledge_base__staging_1788710535');
+             INSERT INTO segments VALUES ('s-live', 'c-live'), ('s-stage', 'c-stage');",
+        )
+        .unwrap();
+        for (seg, n) in [("s-live", 678), ("s-stage", 404)] {
+            for i in 0..n {
+                conn.execute(
+                    "INSERT INTO embeddings (segment_id, embedding_id) VALUES (?1, ?2)",
+                    rusqlite::params![seg, format!("{seg}-{i}")],
+                )
+                .unwrap();
+            }
+        }
+        drop(conn);
+
+        assert_eq!(chunk_count(&db), Some(678));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_chunk_count_without_a_database() {
+        assert_eq!(chunk_count(Path::new("/nonexistent/chroma.sqlite3")), None);
+    }
+
+    #[test]
+    fn no_bm25_line_yet() {
+        assert_eq!(parse_last_bm25("[INFO] Loaded config from /x\n"), None);
+    }
+
+    /// BM25 builds on the first query, so a daemon restarted a minute ago has a
+    /// log whose newest BM25 line describes the process before it. Reporting that
+    /// as the running daemon's health is how a green screen hides a broken index.
+    #[test]
+    fn a_bm25_line_older_than_the_last_startup_is_not_current() {
+        let log = "\
+[INFO] Loaded config from /x/config.yaml
+[INFO] BM25 index built with 678 documents
+[INFO] Loaded config from /x/config.yaml
+[INFO] Uvicorn running on http://127.0.0.1:8801
+";
+        assert_eq!(parse_last_bm25(log), Some((678, false)));
+    }
+
+    fn corpus_with(chunks: Option<usize>, bm25: Option<usize>) -> Corpus {
+        Corpus {
+            name: "t".into(),
+            dir: PathBuf::from("/tmp/t"),
+            port: 8801,
+            sources: vec![],
+            chunks,
+            index_bytes: 0,
+            bm25,
+            bm25_current: true,
+            daemon: DaemonState::Stopped,
+        }
+    }
+
+    #[test]
+    fn one_bm25_entry_per_chunk_is_healthy() {
+        assert_eq!(corpus_with(Some(678), Some(678)).bm25_health(), Bm25Health::Ok);
+    }
+
+    /// The bug that cost an hour: BM25 populated twice, every keyword rank doubled,
+    /// semantic search untouched so nothing looks wrong.
+    #[test]
+    fn exact_multiple_is_the_double_populate_bug() {
+        assert_eq!(
+            corpus_with(Some(678), Some(1356)).bm25_health(),
+            Bm25Health::Duplicated(2)
+        );
+    }
+
+    #[test]
+    fn non_multiple_is_mismatched_not_duplicated() {
+        assert_eq!(corpus_with(Some(678), Some(700)).bm25_health(), Bm25Health::Mismatched);
+    }
+
+    #[test]
+    fn never_indexed_is_unknown_not_a_failure() {
+        assert_eq!(corpus_with(None, None).bm25_health(), Bm25Health::Unknown);
+        assert_eq!(corpus_with(Some(678), None).bm25_health(), Bm25Health::Unknown);
+    }
+
+    /// A stale figure is not evidence either way, however healthy it looks.
+    #[test]
+    fn a_previous_runs_figure_yields_no_verdict() {
+        let mut c = corpus_with(Some(678), Some(678));
+        c.bm25_current = false;
+        assert_eq!(c.bm25_health(), Bm25Health::Unknown);
+        let mut c = corpus_with(Some(678), Some(1356));
+        c.bm25_current = false;
+        assert_eq!(c.bm25_health(), Bm25Health::Unknown);
+    }
+
+    /// Guard against a divide-by-zero dressed up as a health verdict.
+    #[test]
+    fn zero_chunks_with_bm25_entries_is_mismatched() {
+        assert_eq!(corpus_with(Some(0), Some(5)).bm25_health(), Bm25Health::Mismatched);
+    }
+}

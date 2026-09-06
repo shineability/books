@@ -1,0 +1,251 @@
+//! Long-running work, run off the draw loop.
+//!
+//! A reindex takes minutes and the server runs it in a background thread of its
+//! own, reporting through `get_reindex_status`. So this is a thread that polls
+//! and posts updates down a channel; the screen drains that channel on its tick
+//! and never blocks on any of it.
+
+use crate::mcp::Client;
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How often the daemon is asked how far along it is. Fast enough to feel live,
+/// slow enough that polling costs nothing next to the work being polled.
+const POLL: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Detect changed files and rebuild BM25.
+    Smart,
+    /// Delete and re-embed everything. The only thing that rewrites metadata
+    /// baked in at ingest time, such as a source path that has since moved.
+    Full,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Smart => "reindex",
+            Kind::Full => "full rebuild",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Progress {
+    pub phase: String,
+    pub percent: Option<u8>,
+    pub files: Option<(usize, usize)>,
+    pub chunks: Option<(usize, usize)>,
+    pub eta_seconds: Option<u64>,
+    pub errors: usize,
+}
+
+enum Update {
+    Tick(Progress),
+    Done(String),
+    Failed(String),
+}
+
+pub struct Job {
+    pub corpus: String,
+    pub kind: Kind,
+    pub started: Instant,
+    pub progress: Progress,
+    /// `None` while running; `Ok`/`Err` once the daemon says it is finished.
+    pub outcome: Option<Result<String, String>>,
+    rx: Receiver<Update>,
+}
+
+impl Job {
+    pub fn reindex(corpus: &str, port: u16, kind: Kind) -> Self {
+        let (tx, rx) = channel();
+        let name = corpus.to_string();
+        thread::spawn(move || {
+            let update = match run_reindex(port, kind, &tx) {
+                Ok(summary) => Update::Done(summary),
+                Err(e) => Update::Failed(format!("{e:#}")),
+            };
+            let _ = tx.send(update);
+        });
+        let _ = &name;
+        Self {
+            corpus: corpus.to_string(),
+            kind,
+            started: Instant::now(),
+            progress: Progress {
+                phase: "connecting".into(),
+                ..Default::default()
+            },
+            outcome: None,
+            rx,
+        }
+    }
+
+    /// Drain whatever the worker has posted. Never blocks.
+    pub fn poll(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(Update::Tick(p)) => self.progress = p,
+                Ok(Update::Done(s)) => self.outcome = Some(Ok(s)),
+                Ok(Update::Failed(e)) => self.outcome = Some(Err(e)),
+                Err(TryRecvError::Empty) => return,
+                // The worker is gone. If it never reported, say so rather than
+                // leaving a job that appears to run forever.
+                Err(TryRecvError::Disconnected) => {
+                    if self.outcome.is_none() {
+                        self.outcome = Some(Err("the worker stopped without reporting".into()));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+fn run_reindex(port: u16, kind: Kind, tx: &std::sync::mpsc::Sender<Update>) -> Result<String> {
+    let client = Client::connect(port)?;
+    let _ = tx.send(Update::Tick(Progress {
+        phase: "asking the daemon to start".into(),
+        ..Default::default()
+    }));
+
+    let args = match kind {
+        Kind::Smart => json!({ "force": true }),
+        Kind::Full => json!({ "full_rebuild": true }),
+    };
+    let started = client.call("reindex_documents", args)?;
+    if started.get("status").and_then(Value::as_str) == Some("error") {
+        bail!(
+            "{}",
+            started
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the daemon refused to start a reindex")
+        );
+    }
+
+    loop {
+        thread::sleep(POLL);
+        let status = client.call("get_reindex_status", json!({}))?;
+        let r = status.get("reindex").unwrap_or(&Value::Null);
+
+        if r.get("active").and_then(Value::as_bool) != Some(true) {
+            if let Some(err) = r.get("last_error").and_then(Value::as_str) {
+                bail!("{err}");
+            }
+            return Ok(summarise(r.get("last_result")));
+        }
+        let _ = tx.send(Update::Tick(parse_progress(r)));
+    }
+}
+
+/// Whether a corpus daemon is indexing right now.
+///
+/// A stopped or unreachable daemon is not indexing, so this answers false rather
+/// than erroring: the caller wants to know if it is safe to start work, and no
+/// daemon means nothing is running. Two concurrent index jobs is ~3GB each and
+/// has been killed for memory pressure here before.
+pub fn running(port: u16) -> bool {
+    let Ok(client) = Client::connect(port) else {
+        return false;
+    };
+    client
+        .call("get_reindex_status", json!({}))
+        .ok()
+        .and_then(|s| {
+            s.get("reindex")
+                .and_then(|r| r.get("active"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
+fn parse_progress(r: &Value) -> Progress {
+    let n = |k: &str| r.get(k).and_then(Value::as_u64).map(|v| v as usize);
+    Progress {
+        phase: r
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or("indexing")
+            .to_string(),
+        percent: r.get("percent").and_then(Value::as_u64).map(|v| v as u8),
+        files: Some((n("processed").unwrap_or(0), n("total_files").unwrap_or(0))),
+        chunks: Some((
+            n("chunks_processed").unwrap_or(0),
+            n("chunks_total").unwrap_or(0),
+        )),
+        // The server reports 0 before it has enough throughput to estimate.
+        eta_seconds: r
+            .get("eta_seconds")
+            .and_then(Value::as_u64)
+            .filter(|&s| s > 0),
+        errors: n("errors").unwrap_or(0),
+    }
+}
+
+/// A one-line account of what the run did, from whichever counters it reported.
+fn summarise(result: Option<&Value>) -> String {
+    let Some(r) = result else {
+        return "finished".into();
+    };
+    let n = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut parts = vec![format!("{} indexed", n("indexed"))];
+    if n("skipped") > 0 {
+        parts.push(format!("{} unchanged", n("skipped")));
+    }
+    if n("errors") > 0 {
+        parts.push(format!("{} errors", n("errors")));
+    }
+    if n("total_chunks") > 0 {
+        parts.push(format!("{} chunks", n("total_chunks")));
+    }
+    parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_granular_counters() {
+        let r = json!({
+            "active": true, "operation": "smart_reindex", "percent": 52,
+            "processed": 12, "total_files": 23,
+            "chunks_processed": 356, "chunks_total": 678,
+            "eta_seconds": 80, "errors": 0
+        });
+        let p = parse_progress(&r);
+        assert_eq!(p.percent, Some(52));
+        assert_eq!(p.files, Some((12, 23)));
+        assert_eq!(p.chunks, Some((356, 678)));
+        assert_eq!(p.eta_seconds, Some(80));
+    }
+
+    /// The server reports eta 0 until it has throughput to estimate from, and
+    /// "0s remaining" on a job that has barely started is a lie.
+    #[test]
+    fn a_zero_eta_is_no_eta() {
+        let p = parse_progress(&json!({ "active": true, "eta_seconds": 0 }));
+        assert_eq!(p.eta_seconds, None);
+    }
+
+    #[test]
+    fn summarises_only_the_counters_that_matter() {
+        let r = json!({ "indexed": 23, "skipped": 0, "errors": 0, "total_chunks": 678 });
+        assert_eq!(summarise(Some(&r)), "23 indexed, 678 chunks");
+        let r = json!({ "indexed": 1, "skipped": 22, "errors": 2 });
+        assert_eq!(summarise(Some(&r)), "1 indexed, 22 unchanged, 2 errors");
+    }
+}
