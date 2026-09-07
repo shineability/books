@@ -75,7 +75,8 @@ pub fn pin_journal_mode(dir: &Path) -> Journal {
     }
     // `PRAGMA journal_mode=X` returns the resulting mode, so this sets and verifies
     // in one statement. It fails rather than lies if another connection is open.
-    match conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0)) {
+    let set = format!("PRAGMA journal_mode={JOURNAL_MODE}");
+    match conn.query_row(&set, [], |r| r.get::<_, String>(0)) {
         Ok(now) if now.eq_ignore_ascii_case(JOURNAL_MODE) => Journal::Repinned(current),
         Ok(now) => Journal::Failed(format!("asked for {JOURNAL_MODE}, got {now}")),
         Err(e) => Journal::Failed(format!("setting journal_mode: {e}")),
@@ -86,7 +87,13 @@ pub fn pin_journal_mode(dir: &Path) -> Journal {
 ///
 /// `KNOWLEDGE_RAG_DIR` is what selects the corpus: config.py resolves every other
 /// path from it, so the interpreter is shared while the index never is.
-pub fn spawn(dir: &Path, env: &Env) -> Result<Child> {
+/// Launch the daemon, and report what the journal-mode guard found.
+///
+/// The `Journal` comes back rather than staying in the log because a database
+/// left in WAL breaks the next reindex with `(code: 522) disk I/O error` — a
+/// symptom that reads as failing hardware. The log line predicts it; a user who
+/// never opens the log finds out days later.
+pub fn spawn(dir: &Path, env: &Env) -> Result<(Child, Journal)> {
     if !env.python.is_file() {
         bail!("no interpreter at {}", env.python.display());
     }
@@ -99,7 +106,8 @@ pub fn spawn(dir: &Path, env: &Env) -> Result<Child> {
 
     // Before python opens the database, not after. Logged into daemon.log so it
     // sits beside the engine's own startup lines rather than needing a caller.
-    match pin_journal_mode(dir) {
+    let journal = pin_journal_mode(dir);
+    match &journal {
         Journal::Pinned | Journal::Absent => {}
         Journal::Repinned(was) => {
             let _ = writeln!(
@@ -141,7 +149,7 @@ pub fn spawn(dir: &Path, env: &Env) -> Result<Child> {
 
     fs::write(dir.join("daemon.pid"), child.id().to_string())
         .with_context(|| format!("writing {}/daemon.pid", dir.display()))?;
-    Ok(child)
+    Ok((child, journal))
 }
 
 /// The pid of the process actually serving this corpus.
@@ -241,15 +249,32 @@ pub fn log_len(dir: &Path) -> u64 {
     fs::metadata(dir.join("daemon.log")).map(|m| m.len()).unwrap_or(0)
 }
 
+/// The log from `offset` onward.
+///
+/// Seeks rather than reading the whole file. `daemon.log` is appended to on every
+/// start and never truncated — 351 KB here already — while a caller polling for a
+/// completion line wants only the few KB written since it began. `books reindex
+/// <slug>` polls this up to 600 times, so the difference is the whole log copied
+/// 600 times against the tail copied 600 times.
+///
+/// Seeking past the end is not an error: the read simply returns nothing, which
+/// is the right answer for an offset taken before anything was written.
+fn log_since(dir: &Path, offset: u64) -> String {
+    let Ok(mut f) = fs::File::open(dir.join("daemon.log")) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(offset)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 /// Whether the initial indexing pass has finished since `offset`.
 pub fn indexed_since(dir: &Path, offset: u64) -> bool {
-    let Ok(raw) = fs::read(dir.join("daemon.log")) else {
-        return false;
-    };
-    let offset = (offset as usize).min(raw.len());
-    let tail = String::from_utf8_lossy(&raw[offset..]);
-    tail.lines()
-        .any(|l| l.contains("Indexed ") && l.contains(" documents with"))
+    log_since(dir, offset)
+        .lines()
+        .any(crate::engine_log::is_initial_index_done)
 }
 
 /// The watcher's completion line, if it has finished a pass since `offset`.
@@ -259,11 +284,9 @@ pub fn indexed_since(dir: &Path, offset: u64) -> bool {
 /// something actually changed. Matching on the prefix rather than the counts keeps
 /// this true for a pass that adds files as well as one that updates them.
 pub fn watcher_pass_since(dir: &Path, offset: u64) -> Option<String> {
-    let raw = fs::read(dir.join("daemon.log")).ok()?;
-    let offset = (offset as usize).min(raw.len());
-    String::from_utf8_lossy(&raw[offset..])
+    log_since(dir, offset)
         .lines()
-        .find(|l| l.contains("[WATCHER] Auto-reindexed:"))
+        .find(|l| crate::engine_log::is_watcher_pass(l))
         .map(|l| l.trim().to_string())
 }
 

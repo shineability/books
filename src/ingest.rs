@@ -166,7 +166,7 @@ pub fn source_dir(kb_root: &Path, slug: &str) -> PathBuf {
 /// The profile is written first and kept: it records what this conversion was
 /// made from, and re-running with a hand-edited field is how a bad derivation
 /// gets corrected.
-pub fn convert(kb_root: &Path, p: &Profile) -> Result<ConvertReport> {
+fn convert(kb_root: &Path, p: &Profile) -> Result<ConvertReport> {
     let dir = source_dir(kb_root, &p.slug);
     // Converting into `sources/` *is* enrolling, so a conversion that dies partway
     // leaves a directory holding a profile and poppler's XML but no markdown —
@@ -187,10 +187,22 @@ fn convert_into(dir: &Path, p: &Profile) -> Result<ConvertReport> {
 
     let profile_path = dir.join("book.json");
     if !profile_path.exists() {
+        // The whole profile, not just its name. `convert`'s contract is that
+        // book.json records what this conversion was made from — and the user
+        // has just been shown these numbers and approved them, so re-deriving
+        // them inside bind.py would make the approval meaningless and let a
+        // later run silently disagree with the one that was confirmed. bind.py
+        // measures only what is absent, so writing them is what pins them.
         let body = json!({
             "slug": p.slug,
             "title": p.title,
             "pdf": p.pdf.to_string_lossy(),
+            "page_offset": p.page_offset,
+            "body_start": p.body_start,
+            "index_start": p.index_start,
+            "chapters": p.chapters,
+            "citation": p.citation,
+            "segmentation": p.segmentation,
         });
         std::fs::write(&profile_path, format!("{body:#}\n"))
             .with_context(|| format!("writing {}", profile_path.display()))?;
@@ -262,7 +274,33 @@ fn parse_convert(stdout: &str, dir: PathBuf) -> Result<ConvertReport> {
 /// Edited as text rather than round-tripped through a YAML serialiser, for the
 /// reason the corpus template exists: this file is meant to stay readable and
 /// diffable, comments and expansion groups included.
-pub fn register_category(corpus_dir: &Path, slug: &str) -> Result<bool> {
+/// Add a book to the knowledge base: register its category, then convert it.
+///
+/// That order is the whole reason this function exists. The daemon watches
+/// `sources/` and indexes what appears there on its own, deriving each chunk's
+/// category from the path — so a mapping that arrives after the files do leaves
+/// the book indexed but unreachable, its chunks stamped `general`. That has
+/// happened here, to 1,784 chunks.
+///
+/// It used to be a comment at the call site, which is the wrong altitude: nothing
+/// stopped the next caller getting it backwards, and the failure is invisible
+/// until a scoped search comes back empty. `register_category` and `convert` are
+/// private now, so this is the only way in.
+///
+/// `announce` is called the moment the category is written, because conversion
+/// then runs silently for minutes and that line is the only sign it started.
+pub fn add(
+    kb_root: &Path,
+    p: &Profile,
+    announce: impl Fn(&str),
+) -> Result<ConvertReport> {
+    if register_category(kb_root, &p.slug)? {
+        announce(&p.slug);
+    }
+    convert(kb_root, p)
+}
+
+fn register_category(corpus_dir: &Path, slug: &str) -> Result<bool> {
     let path = corpus_dir.join("config.yaml");
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("reading {}", path.display()))?;

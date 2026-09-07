@@ -133,5 +133,44 @@ class BindConverter(unittest.TestCase):
             self.assertNotIn("Licensed to", text, f"{name} leaks the licence watermark")
 
 
+class ProfileLoading(unittest.TestCase):
+    """`citation` decides whether every heading in a book says `p. 91` or
+    `PDF p. 112`. Getting it wrong is silent and wrong on every chunk."""
+
+    longMessage = False
+
+    def load(self, profile):
+        """Run load_profile over a profile, with derivation stubbed."""
+        sys.path.insert(0, str(HERE))
+        import bind, derive
+        real = derive.derive
+        derive.derive = lambda _xml: dict(
+            page_offset=0, front=[1, 4], index_start=200, body_start=5,
+            chapters=12, citation="pdf", segmentation="outline-unlabelled")
+        try:
+            tmp = tempfile.mkdtemp(prefix="bind-profile-")
+            profile = dict(profile, pdf=json.loads(PROFILE.read_text())["pdf"])
+            path = Path(tmp) / "book.json"
+            path.write_text(json.dumps(profile))
+            bind.load_profile(str(path), xml_path="stubbed")
+            return bind.CITATION
+        finally:
+            derive.derive = real
+
+    # A profile carrying every required key used to skip derivation altogether,
+    # so citation fell through to "printed" and put a confident, fabricated page
+    # number on a book that prints none.
+    HAND_WRITTEN = dict(page_offset=0, front=[1, 4], index_start=200,
+                        body_start=5, chapters=12)
+
+    def test_citation_is_measured_when_a_profile_omits_it(self):
+        self.assertEqual(self.load(self.HAND_WRITTEN), "pdf",
+                         "a profile with no citation did not get the measured one")
+
+    def test_a_stated_citation_wins_over_the_measured_one(self):
+        self.assertEqual(self.load(dict(self.HAND_WRITTEN, citation="printed")),
+                         "printed", "a hand-set citation was overridden")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

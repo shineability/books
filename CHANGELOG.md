@@ -101,6 +101,29 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **A book that prints no page numbers no longer risks citing pages it does not
+  have.** `citation` was read through a fallback chain of its own rather than the
+  list of fields the converter measures, so a `book.json` already carrying the
+  five required fields skipped derivation entirely and fell through to `printed`
+  — putting a confident, fabricated `p. N` on every chunk of a book whose folios
+  were never found. It is measured and promoted like every other field now, and
+  `books add` writes the profile it showed you into `book.json` instead of
+  discarding it for the converter to guess at again.
+- **`books --list` reports a book whose conversion left no markdown.** Only the
+  interactive screen did. The two had each grown their own copy of the same three
+  warning conditions and drifted apart, so a book whose category registered but
+  whose conversion died was visible in one and silent in the other; both now read
+  the same list.
+- **`books reindex <slug> --full` is refused instead of quietly ignoring
+  `--full`.** The flag asks for the whole library, which is the opposite of
+  naming one book.
+- A journal-mode failure at daemon start now reaches the screen. It was written
+  only to `daemon.log`, so the first sign of it was a reindex dying days later
+  with what looks like disk failure.
+- `books serve`, `stop` and `restart` say which phase they were stuck in when
+  they time out, instead of only how long they waited. "Still loading the
+  embedding model" and "the port is already held" want opposite responses.
+
 - **`books reindex` works again.** It had failed every attempt, indexing 0 or 1
   files and erroring on the rest with `(code: 522) disk I/O error`, which reads
   as failing hardware and is not. The cause was the journal mode: knowledge-rag

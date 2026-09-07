@@ -15,7 +15,7 @@ is also what recovers the printed page number for citations.
 Usage:  python3 bind.py <book>.json
 Output: the profile's `out` directory, one file per chapter plus indexes.
 """
-import json, os, re, subprocess, sys, unicodedata
+import json, os, re, sys, unicodedata
 import derive as _derive
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
@@ -238,8 +238,7 @@ def classify(sp, typo):
     # A bare number alone in the top or bottom margin is a folio. The footer cut
     # has to sit low enough to keep figure captions, which on some books leaves
     # the page number inside the band -- where it gets welded into a sentence.
-    if txt.isdigit() and len(txt) <= 4 and (
-            sp["top"] > typo.page_height * 0.85 or sp["top"] < typo.page_height * 0.12):
+    if _derive.looks_like_folio(txt, sp["top"], typo.page_height, max_digits=4):
         return "drop"
 
     if (fam, size) in typo.mono:
@@ -427,13 +426,13 @@ def build_lines(spans):
 # ---------------------------------------------------------------- markdown
 # Wingdings2 renders its bullet as U+00A1; other Manning titles use U+2022 or the
 # private-use glyphs, so strip any run of them from the head of a bullet label.
-BULLET_GLYPHS = re.compile(r"^[\u00a7\u00a1\u2022\u25aa\u25cf\u25a0\u2023\u2043"
-                           r"\ue000-\uf8ff\s]+")
+# The class is shared so that a new publisher's glyph is one edit, not two.
+GLYPH_CHARS = r"\u00a7\u00a1\u2022\u25aa\u25cf\u25a0\u2023\u2043\ue000-\uf8ff"
+BULLET_GLYPHS = re.compile(rf"^[{GLYPH_CHARS}\s]+")
 
 # A whole span that is one of these and nothing else. Kept separate from the strip
 # pattern above, which removes a leading run from a label that follows it.
-LONE_GLYPH = re.compile(r"^[\u00a7\u00a1\u2022\u25aa\u25cf\u25a0\u2023\u2043"
-                        r"\ue000-\uf8ff]$")
+LONE_GLYPH = re.compile(rf"^[{GLYPH_CHARS}]$")
 # A numbered list item's marker hangs into the margin, left of the text column.
 LIST_MARKER = re.compile(r"^\d{1,2}[.)]\s")
 
@@ -584,7 +583,7 @@ def _same_title(text, title):
     return bool(head) and (head == chap or (len(head) > 8 and chap.endswith(head)))
 
 
-def convert(pages, first, last, title, subtitle_lines, body_face=None, para_gap=26):
+def convert(pages, first, last, title, subtitle_lines, body_face, para_gap):
     e = Emitter()
     e.out += [f"# {title}", ""] + subtitle_lines + [""]
     prev_bottom = None
@@ -653,6 +652,18 @@ def slug(s):
     return s
 
 
+# Everything load_profile measures rather than demands. `citation` and
+# `segmentation` are in this list rather than read through a fallback of their own,
+# which is a distinction that cost a book: a profile carrying the other five keys
+# skipped derivation entirely, so `citation` fell through to "printed" and stamped
+# a confident, fabricated `p. N` on every chunk of a book that prints no page
+# numbers at all. One list means a key cannot be measured-but-not-promoted again.
+DERIVED_KEYS = ("page_offset", "front", "index_start", "body_start", "chapters",
+                "citation", "segmentation")
+# The subset without which there is nothing to convert. The rest have defaults.
+REQUIRED_KEYS = ("page_offset", "front", "index_start", "body_start", "chapters")
+
+
 def load_profile(path, xml_path=None):
     """Read a per-book profile and install it as module state.
 
@@ -668,15 +679,13 @@ def load_profile(path, xml_path=None):
     # The profile lives beside the markdown it describes, so its own directory is
     # the output directory unless a book says otherwise.
     OUT = os.path.expanduser(prof["out"]) if "out" in prof else os.path.dirname(os.path.abspath(path))
-    if xml_path and any(k not in prof for k in
-                        ("page_offset", "front", "index_start", "body_start", "chapters")):
+    if xml_path and any(k not in prof for k in DERIVED_KEYS):
         measured = _derive.derive(xml_path)
-        for key in ("page_offset", "front", "index_start", "body_start", "chapters"):
+        for key in DERIVED_KEYS:
             if key not in prof and measured.get(key) is not None:
                 prof[key] = measured[key]
         prof.setdefault("_derived", measured)
-    missing = [k for k in ("page_offset", "front", "index_start", "body_start", "chapters")
-               if k not in prof]
+    missing = [k for k in REQUIRED_KEYS if k not in prof]
     if missing:
         sys.exit("profile is missing fields that could not be measured: "
                  + ", ".join(missing))
@@ -686,7 +695,10 @@ def load_profile(path, xml_path=None):
     BODY_START = prof["body_start"]
     CHAPTERS = prof["chapters"]
     # A book with no printed folio cites its PDF page, and says which it is.
-    CITATION = prof.get("citation", prof.get("_derived", {}).get("citation", "printed"))
+    # `citation` is promoted like every other measured key, so by here it is present
+    # whenever anything was measured; the default only covers a profile written
+    # entirely by hand.
+    CITATION = prof.get("citation", "printed")
     CODE_NOTE = prof.get("code_note")
     CODE_NOTE_RANGE = tuple(prof.get("code_note_range", (0, 0)))
     if not os.path.isfile(DEFAULT_PDF):

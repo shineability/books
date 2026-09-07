@@ -1,5 +1,6 @@
 //! Plain data describing the knowledge base. No I/O lives here.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// A converted book under `~/books/sources/<slug>/`.
@@ -35,9 +36,10 @@ pub struct Index {
     pub root: PathBuf,
     pub port: u16,
     /// Categories the daemon will accept, from `category_mappings` in
-    /// `config.yaml`. A book missing from this list still gets indexed — filed
-    /// under `general` — and is then refused by every scoped search.
-    pub categories: Vec<String>,
+    /// `config.yaml`. A book missing from this set still gets indexed — filed
+    /// under `general` — and is then refused by every scoped search. Ask
+    /// [`Index::addresses`] rather than reaching in here.
+    pub categories: BTreeSet<String>,
     /// Chunks in `chroma.sqlite3`. `None` when the index has never been built.
     pub chunks: Option<usize>,
     /// Bytes under `data/` — the Chroma database plus metadata and lockfiles.
@@ -53,6 +55,18 @@ pub struct Index {
 }
 
 impl Index {
+    /// Whether a scoped search can name this book.
+    ///
+    /// The comparison looks odd — a *slug* against `category_mappings`' *values*
+    /// — and is correct only because `ingest::register_category` writes the slug
+    /// as both key and value. That identity is the whole reason a book's
+    /// directory name is the thing you pass as `category`, and this is the one
+    /// place it is asserted, so every caller asks here rather than open-coding
+    /// the lookup and quietly depending on it.
+    pub fn addresses(&self, slug: &str) -> bool {
+        self.categories.contains(slug)
+    }
+
     /// Whether BM25 holds one entry per chunk.
     ///
     /// knowledge-rag 4.8.5 double-populates BM25 when one process both builds and
@@ -108,7 +122,45 @@ pub struct Library {
     pub index: Index,
 }
 
+/// A problem worth surfacing without being asked for it.
+///
+/// The set of conditions lives here rather than in each renderer because there
+/// are two renderers — `books --list` and the screen's attention pane — and they
+/// had already drifted apart: a book whose category registered but whose
+/// conversion died was reported by one and silently omitted by the other. What a
+/// caller still chooses is the wording and the styling, which is why this carries
+/// the finding rather than a formatted string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Concern {
+    /// No `category_mappings` entry, so no scoped search can name this book.
+    NoCategory(String),
+    /// A source directory holding no markdown: a conversion that did not finish.
+    NoMarkdown(String),
+    /// BM25 does not hold one entry per chunk.
+    Bm25(Bm25Health),
+}
+
 impl Library {
+    /// Everything wrong with the knowledge base that the user has not asked about.
+    pub fn concerns(&self) -> Vec<Concern> {
+        let mut out: Vec<Concern> = self
+            .unmapped_sources()
+            .iter()
+            .map(|s| Concern::NoCategory(s.slug.clone()))
+            .collect();
+        out.extend(
+            self.sources
+                .iter()
+                .filter(|s| s.files == 0)
+                .map(|s| Concern::NoMarkdown(s.slug.clone())),
+        );
+        let health = self.index.bm25_health();
+        if !matches!(health, Bm25Health::Ok | Bm25Health::Unknown) {
+            out.push(Concern::Bm25(health));
+        }
+        out
+    }
+
     /// Books that are indexed but cannot be searched by name.
     ///
     /// This is what remains of the old "orphan source" check. Membership is no
@@ -120,7 +172,7 @@ impl Library {
     pub fn unmapped_sources(&self) -> Vec<&Source> {
         self.sources
             .iter()
-            .filter(|s| !self.index.categories.contains(&s.slug))
+            .filter(|s| !self.index.addresses(&s.slug))
             .collect()
     }
 }

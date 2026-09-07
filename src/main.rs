@@ -5,6 +5,7 @@
 
 mod daemon;
 mod discover;
+mod engine_log;
 mod env;
 mod ingest;
 mod job;
@@ -16,7 +17,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use discover::{health_label, human_bytes};
-use model::{Bm25Health, DaemonState};
+use model::{Concern, DaemonState};
 
 fn main() -> Result<()> {
     let Some(arg) = std::env::args().nth(1) else {
@@ -26,11 +27,11 @@ fn main() -> Result<()> {
         "--list" | "-l" => list(),
         "add" => add_cmd(),
         "reindex" => reindex_cmd(),
-        "rebuild" => rebuild_cmd(),
+        "rebuild" => rebuild(),
         "catalog" => catalog_cmd(),
-        "serve" => daemon_cmd('s', "serve", FIRST_BUILD_WAIT),
-        "stop" => daemon_cmd('x', "stop", Duration::from_secs(60)),
-        "restart" => daemon_cmd('R', "restart", Duration::from_secs(600)),
+        "serve" => daemon_cmd(ui::Action::Serve, "serve", FIRST_BUILD_WAIT),
+        "stop" => daemon_cmd(ui::Action::Stop, "stop", Duration::from_secs(60)),
+        "restart" => daemon_cmd(ui::Action::Restart, "restart", Duration::from_secs(600)),
         "--call" => {
             // Diagnostic: talk to the daemon directly. The MCP client is
             // otherwise only exercised from a background thread, where a
@@ -141,7 +142,7 @@ fn catalog_cmd() -> Result<()> {
     // Every book under sources/ is indexed; what a book can still lack is a
     // `category_mappings` entry, without which the daemon files its chunks under
     // `general` and refuses its slug in a scoped search.
-    let addressable = |slug: &String| library.index.categories.contains(slug);
+    let addressable = |slug: &str| library.index.addresses(slug);
 
     if json {
         let books: Vec<_> = library
@@ -233,16 +234,11 @@ fn add_cmd() -> Result<()> {
         return Ok(());
     }
 
-    // Register the category BEFORE writing any markdown. The daemon watches
-    // sources/ and indexes what appears there on its own, deriving each chunk's
-    // category from the path — so a mapping that arrives after the files do
-    // leaves the book indexed but unreachable, its chunks stamped `general`.
-    // That has happened here, to 1,784 chunks.
-    if ingest::register_category(&root, &profile.slug)? {
-        println!("  registered category {}", profile.slug);
-    }
-
-    let report = ingest::convert(&root, &profile)?;
+    // `ingest::add` registers the category before writing any markdown; see its
+    // doc for why that order is not negotiable.
+    let report = ingest::add(&root, &profile, |slug| {
+        println!("  registered category {slug}");
+    })?;
     println!(
         "  converted: {} files, {} figures, {} listings -> {}",
         report.files,
@@ -253,13 +249,13 @@ fn add_cmd() -> Result<()> {
 
     // Index this book alone rather than re-embedding the library. `books add`
     // rebuilt for years because a rebuild is the only thing that rewrites the
-    // category stamped onto a chunk at ingest — but `add_document` takes the
-    // category as an argument and stamps it correctly on the way in, so that
-    // reason does not apply. See `job::add_book`.
+    // category stamped onto a chunk at ingest — but `register_category` now runs
+    // before the conversion, so the watcher stamps the right one on its first
+    // pass and that reason no longer applies.
     //
     // A rebuild is still the fallback, and the only route when the daemon is
-    // down: `add_document` needs something to talk to, and a restart alone would
-    // index nothing, since the watcher only sees changes made while it runs.
+    // down: the watcher only sees changes made while it runs, so a restart alone
+    // would index nothing.
     if !library.index.daemon.is_running() {
         println!("  daemon is down, so indexing the whole library instead");
         return rebuild();
@@ -280,7 +276,7 @@ fn add_cmd() -> Result<()> {
     // One restart, two reasons: the search side validates a category against a
     // list read at startup, so a brand-new one is rejected with `Invalid
     // category` until then, and BM25 is built at startup too.
-    println!("{}", ui::headless('R', Duration::from_secs(600))?);
+    println!("{}", ui::headless(ui::Action::Restart, Duration::from_secs(600))?);
     Ok(())
 }
 
@@ -331,11 +327,11 @@ const WATCH_WAIT: Duration = Duration::from_secs(600);
 fn rebuild() -> Result<()> {
     let library = discover::scan(&discover::books_root())?;
     if library.index.daemon.is_running() {
-        println!("\n{}", ui::headless('x', Duration::from_secs(60))?);
+        println!("\n{}", ui::headless(ui::Action::Stop, Duration::from_secs(60))?);
     }
     clear_index(&library.root)?;
     println!("  index cleared — rebuilding from sources/, this takes minutes");
-    println!("{}", ui::headless('s', FIRST_BUILD_WAIT)?);
+    println!("{}", ui::headless(ui::Action::Serve, FIRST_BUILD_WAIT)?);
     Ok(())
 }
 
@@ -363,10 +359,6 @@ fn clear_index(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn rebuild_cmd() -> Result<()> {
-    rebuild()
-}
-
 /// Reindex from the command line, printing progress until it finishes.
 ///
 /// The screen has had this on `i` and `F` since the beginning; there was no way
@@ -386,6 +378,12 @@ fn reindex_cmd() -> Result<()> {
         anyhow::bail!("the daemon is not running — books serve first");
     }
     match slug {
+        // Not silently ignored: `--full` asks for the nuclear whole-library path,
+        // which is the opposite of naming one book, so a run that means both means
+        // neither.
+        Some(_) if kind == job::Kind::Full => {
+            anyhow::bail!("--full reindexes the whole library, so it cannot name a book")
+        }
         Some(slug) => reindex_book(&library, &slug),
         None => reindex_printing(library.index.port, kind),
     }
@@ -414,13 +412,13 @@ fn reindex_book(library: &model::Library, slug: &str) -> Result<()> {
         })?;
 
     let root = &library.root;
-    // Before the touch, so a pass the watcher was already running cannot be
+    // Taken before the touch, so a pass the watcher was already running cannot be
     // mistaken for ours.
-    let offset = daemon::log_len(root);
+    let cursor = job::WatcherCursor::here(root);
     let marked = job::touch_book(root, &book.slug)?;
     println!("  marked {marked} files in {slug}, waiting for the watcher ...");
 
-    match job::await_watcher_pass(root, offset, BOOK_WATCH_WAIT) {
+    match cursor.await_pass(BOOK_WATCH_WAIT) {
         Some(line) => {
             println!("  {line}");
             println!("  every other book left alone");
@@ -542,7 +540,7 @@ fn shellexpand(p: &str) -> String {
 }
 
 /// Drive one daemon action from the command line, for a shell or a scheduled job.
-fn daemon_cmd(key: char, verb: &str, timeout: Duration) -> Result<()> {
+fn daemon_cmd(action: ui::Action, verb: &str, timeout: Duration) -> Result<()> {
     let mut assume_yes = false;
     for a in std::env::args().skip(2) {
         match a.as_str() {
@@ -553,7 +551,7 @@ fn daemon_cmd(key: char, verb: &str, timeout: Duration) -> Result<()> {
     if verb == "serve" {
         catch_up(assume_yes)?;
     }
-    println!("{}", ui::headless(key, timeout)?);
+    println!("{}", ui::headless(action, timeout)?);
     Ok(())
 }
 
@@ -574,7 +572,7 @@ fn list() -> Result<()> {
         // and is simply unreachable by name.
         let note = if s.files == 0 {
             "   no markdown — the conversion did not finish".to_string()
-        } else if ix.categories.contains(&s.slug) {
+        } else if ix.addresses(&s.slug) {
             String::new()
         } else {
             "   no category — a scoped search cannot reach it".to_string()
@@ -610,31 +608,29 @@ fn list() -> Result<()> {
         human_bytes(ix.index_bytes)
     );
 
-    // Problems worth surfacing without being asked.
-    let unmapped = library.unmapped_sources();
-    let unhealthy = !matches!(ix.bm25_health(), Bm25Health::Ok | Bm25Health::Unknown);
-    if !unmapped.is_empty() || unhealthy {
+    // Problems worth surfacing without being asked. The conditions come from
+    // `Library::concerns` so that this and the screen's attention pane cannot
+    // disagree about what counts as one; only the wording is chosen here.
+    let concerns = library.concerns();
+    if !concerns.is_empty() {
         println!("\nATTENTION");
-        for s in unmapped {
-            // Deliberately not "indexed as `general`": whether it is in the index
-            // at all depends on when it was converted relative to the last build.
-            // What is always true is that no scoped search can name it.
-            println!(
-                "  {:<26} no category — scoped search cannot reach it; add it and books rebuild",
-                s.slug
-            );
-        }
-        for s in library.sources.iter().filter(|s| s.files == 0) {
-            println!(
-                "  {:<26} no markdown — a conversion left this behind; remove it or re-run books add",
-                s.slug
-            );
-        }
-        if unhealthy {
-            println!(
-                "  bm25 {} — restart the daemon to rebuild it once",
-                health_label(ix.bm25_health())
-            );
+        for c in concerns {
+            match c {
+                // Deliberately not "indexed as `general`": whether it is in the
+                // index at all depends on when it was converted relative to the
+                // last build. What is always true is that no scoped search can
+                // name it.
+                Concern::NoCategory(slug) => println!(
+                    "  {slug:<26} no category — scoped search cannot reach it; add it and books rebuild"
+                ),
+                Concern::NoMarkdown(slug) => println!(
+                    "  {slug:<26} no markdown — a conversion left this behind; remove it or re-run books add"
+                ),
+                Concern::Bm25(h) => println!(
+                    "  bm25 {} — restart the daemon to rebuild it once",
+                    health_label(h)
+                ),
+            }
         }
     }
 

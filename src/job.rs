@@ -8,7 +8,7 @@
 use crate::mcp::Client;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -268,7 +268,7 @@ pub fn touch_book(root: &Path, slug: &str) -> Result<usize> {
     let mut marked = 0;
     for entry in std::fs::read_dir(&dir)? {
         let path = entry?.path();
-        if path.extension().is_none_or(|e| e != "md") {
+        if !crate::discover::is_markdown(&path) {
             continue;
         }
         let mut f = std::fs::File::options().read(true).write(true).open(&path)?;
@@ -287,21 +287,48 @@ pub fn touch_book(root: &Path, slug: &str) -> Result<usize> {
     Ok(marked)
 }
 
-/// Block until the watcher reports a completed incremental pass, or `timeout`.
+/// A position in the daemon log, taken before an action so that a pass reported
+/// afterwards can be told from one already logged.
 ///
-/// Waits on the *log* rather than on a chunk count, because a reindexed book ends
-/// with the same number of files it started with — `indexed_file_count` is already
-/// satisfied before the pass begins and would return instantly.
-pub fn await_watcher_pass(dir: &Path, offset: u64, timeout: Duration) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(line) = crate::daemon::watcher_pass_since(dir, offset) {
-            return Some(line);
+/// The ordering — read the log length, *then* change something — used to be a
+/// comment at the call site with a bare `u64` threaded through two modules. It is
+/// a type now because getting it backwards is silent: the watcher's previous pass
+/// is still in the log, so the wait returns instantly with someone else's line and
+/// the command reports success without having reindexed anything.
+pub struct WatcherCursor {
+    dir: PathBuf,
+    offset: u64,
+}
+
+impl WatcherCursor {
+    /// Mark the end of the log as it stands now.
+    pub fn here(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            offset: crate::daemon::log_len(dir),
         }
-        if Instant::now() >= deadline {
-            return None;
+    }
+
+    /// Block until the watcher reports a completed pass after this cursor, or
+    /// until `timeout`.
+    ///
+    /// Waits on the *log* rather than on a chunk count, because a reindexed book
+    /// ends with the same number of files it started with —
+    /// [`await_watcher`]'s signal is already satisfied before the pass begins and
+    /// would return instantly. Two signals, deliberately: they answer different
+    /// questions, and collapsing them into one enum would only make both callers
+    /// unpack it again.
+    pub fn await_pass(&self, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(line) = crate::daemon::watcher_pass_since(&self.dir, self.offset) {
+                return Some(line);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(POLL);
         }
-        thread::sleep(POLL);
     }
 }
 

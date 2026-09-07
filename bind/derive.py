@@ -21,6 +21,21 @@ LABEL_RE = re.compile(r"^\s*(?:chapter\s+|appendix\s*)?([0-9]{1,2}|[A-H])\b", re
 TITLE_LABEL_RE = re.compile(r"^\s*(chapter|appendix|part)\b\s*([0-9]{1,2}|[A-H])?", re.I)
 
 
+def looks_like_folio(text, top, page_height, max_digits):
+    """Is this span a bare page number alone in the top or bottom margin?
+
+    Shared with bind.py, which drops such a span from the prose; here the same
+    spans are what page_offset is measured from. One predicate because a number
+    bind keeps is a number this must not count, and vice versa.
+
+    isdigit() is true for superscript footnote markers (¹²³) that int() then
+    rejects, killing the whole derivation on any book that prints one in a
+    margin. isdecimal() is the test that matches int().
+    """
+    return (text.isdecimal() and len(text) <= max_digits
+            and (top < page_height * 0.12 or top > page_height * 0.85))
+
+
 def pdf_to_xml(pdf, xml_path):
     """Run poppler and write XML that ElementTree will actually accept.
 
@@ -33,22 +48,13 @@ def pdf_to_xml(pdf, xml_path):
     raw = subprocess.run(["pdftohtml", "-xml", "-i", "-stdout", pdf],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          check=True).stdout
-    # Drop only the byte runs that are not UTF-8 at all. Decoding with
-    # errors="replace" and deleting every U+FFFD looks equivalent and is not:
-    # poppler emits that character itself for a glyph it cannot map, and
-    # removing those changed the text of a book that had nothing wrong with it.
-    out, i = bytearray(), 0
-    while i < len(raw):
-        try:
-            raw[i:].decode("utf-8")
-        except UnicodeDecodeError as bad:
-            out += raw[i:i + bad.start]
-            i += bad.end
-            continue
-        out += raw[i:]
-        break
+    # Drop only the byte runs that are not UTF-8 at all. errors="ignore" does
+    # exactly that. errors="replace" plus deleting every U+FFFD looks equivalent
+    # and is not: poppler emits that character itself for a glyph it cannot map,
+    # and removing those changed the text of a book that had nothing wrong with
+    # it. "ignore" leaves poppler's own U+FFFD alone, because it is valid UTF-8.
     with open(xml_path, "wb") as fh:
-        fh.write(bytes(out))
+        fh.write(raw.decode("utf-8", "ignore").encode("utf-8"))
 
 
 def opening_label(page):
@@ -89,11 +95,7 @@ def derive(xml_path):
         h = float(p.get("height"))
         for t in p.iter("text"):
             s = "".join(t.itertext()).strip()
-            # isdigit() is true for superscript footnote markers (¹²³) that int()
-            # then rejects, killing the whole derivation on any book that prints
-            # one in a margin. isdecimal() is the test that matches int().
-            if s.isdecimal() and len(s) <= 3 and (
-                    float(t.get("top")) < h * 0.12 or float(t.get("top")) > h * 0.85):
+            if looks_like_folio(s, float(t.get("top")), h, max_digits=3):
                 votes[n - int(s)] += 1
     # Every body page prints a folio, so every page is an eligible voter. Dividing
     # by the votes actually cast instead let a book whose folios barely extract

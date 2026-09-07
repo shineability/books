@@ -98,22 +98,23 @@ fn read_profile(dir: &Path) -> (Option<String>, Option<String>) {
     (field("title"), field("author"))
 }
 
-/// Recursive file count and byte total. Symlinks are not followed: a source is a
-/// real directory of markdown, and nothing under `~/books` links sideways.
-fn tree_size(dir: &Path) -> (usize, u64) {
-    tree_size_where(dir, &|_| true)
-}
-
 /// What the daemon will actually index: `supported_formats` is `.md`, so a book's
 /// `book.json` and the poppler XML beside it are not documents. Counting them
 /// makes a source that failed to convert look like it holds two files.
-fn markdown_size(dir: &Path) -> (usize, u64) {
-    tree_size_where(dir, &|p| {
-        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
-    })
+///
+/// One definition, because the answer decides three separate things — how many
+/// files a book reports, which files `books reindex <slug>` marks, and which the
+/// unindexed-document check walks. Those numbers get compared to each other, so
+/// a book whose files are `.MD` must not be twelve files to one and none to the
+/// next.
+pub(crate) fn is_markdown(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
-fn tree_size_where(dir: &Path, keep: &dyn Fn(&Path) -> bool) -> (usize, u64) {
+/// Recursive count and byte total of the markdown under `dir`. Symlinks are not
+/// followed: a source is a real directory of markdown, and nothing under
+/// `~/books` links sideways.
+fn markdown_size(dir: &Path) -> (usize, u64) {
     let mut files = 0;
     let mut bytes = 0;
     let Ok(entries) = fs::read_dir(dir) else {
@@ -122,15 +123,31 @@ fn tree_size_where(dir: &Path, keep: &dyn Fn(&Path) -> bool) -> (usize, u64) {
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            let (f, b) = tree_size_where(&entry.path(), keep);
+            let (f, b) = markdown_size(&entry.path());
             files += f;
             bytes += b;
-        } else if ft.is_file() && keep(&entry.path()) {
+        } else if ft.is_file() && is_markdown(&entry.path()) {
             files += 1;
             bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
         }
     }
     (files, bytes)
+}
+
+/// Recursive byte total of everything under `dir`, markdown or not — what
+/// `data/` costs on disk. Symlinks are not followed, as above.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(ft) if ft.is_dir() => dir_bytes(&entry.path()),
+            Ok(ft) if ft.is_file() => entry.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// The one search engine, read from `~/books` itself.
@@ -155,7 +172,7 @@ fn read_index(root: &Path) -> Result<Index> {
         port: cfg.server.port.unwrap_or(DEFAULT_PORT),
         categories: cfg.category_mappings.into_values().collect(),
         chunks: chunk_count(&root.join("data/chroma_db/chroma.sqlite3")),
-        index_bytes: tree_size(&root.join("data")).1,
+        index_bytes: dir_bytes(&root.join("data")),
         bm25: bm25.map(|(n, _)| n),
         bm25_current: bm25.is_some_and(|(_, current)| current),
         daemon: daemon_state(root),
@@ -228,7 +245,7 @@ fn markdown_under(dir: &Path, base: &Path) -> Vec<String> {
         let path = entry.path();
         if path.is_dir() {
             out.extend(markdown_under(&path, base));
-        } else if path.extension().is_some_and(|e| e == "md")
+        } else if is_markdown(&path)
             && let Ok(rel) = path.strip_prefix(base)
         {
             out.push(rel.to_string_lossy().into_owned());
@@ -293,11 +310,37 @@ const LIVE_CHUNKS: &str = r"
 /// not to index anything itself.
 pub fn indexed_file_count(root: &Path, slug: &str) -> usize {
     let db = root.join("data/chroma_db/chroma.sqlite3");
-    let prefix = format!("{slug}/");
-    indexed_relpaths(&db)
-        .map(|seen| seen.iter().filter(|rel| rel.starts_with(&prefix)).count())
+    let Ok(conn) = rusqlite::Connection::open(&db) else {
+        return 0;
+    };
+    // Counted in SQL rather than by pulling every path back and filtering. This is
+    // polled every 1.5s for up to ten minutes while `books add` waits for the
+    // watcher, and the whole-library form materialised a String per file per poll
+    // — 45 of them to keep the one that mattered.
+    let pattern = format!("%/sources/{}/%", like_escape(slug));
+    conn.query_row(INDEXED_FILES_UNDER, [pattern], |r| r.get::<_, i64>(0))
+        .map(|n| n.max(0) as usize)
         .unwrap_or(0)
 }
+
+/// Neutralise LIKE's own wildcards so a slug is matched literally. Paired with
+/// `ESCAPE '\\'` in the query.
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// How many distinct files one book has in every collection that is not staging.
+const INDEXED_FILES_UNDER: &str = r"
+    SELECT COUNT(DISTINCT m.string_value)
+      FROM embedding_metadata m
+      JOIN embeddings e ON e.id = m.id
+      JOIN segments s ON s.id = e.segment_id
+      JOIN collections c ON c.id = s.collection
+     WHERE m.key = 'source'
+       AND m.string_value IS NOT NULL
+       AND m.string_value LIKE ?1 ESCAPE '\'
+       AND c.name NOT LIKE '%\_\_staging\_%' ESCAPE '\'
+";
 
 /// Size of the BM25 corpus, from the last `BM25 index built with N documents`
 /// line in the daemon log. This is the only place the server reports it.
@@ -314,12 +357,10 @@ fn parse_last_bm25(log: &str) -> Option<(usize, bool)> {
     let mut count = None;
     let mut started_since = false;
     for line in log.lines() {
-        if line.contains("Loaded config from") {
+        if crate::engine_log::is_process_start(line) {
             started_since = true;
         }
-        if let Some(rest) = line.split_once("BM25 index built with ")
-            && let Some(n) = rest.1.split_whitespace().next()?.parse::<usize>().ok()
-        {
+        if let Some(n) = crate::engine_log::bm25_size(line) {
             count = Some(n);
             started_since = false;
         }
@@ -492,6 +533,30 @@ mod tests {
         dir
     }
 
+    /// `books add` waits on this count, so it must see one book and not its
+    /// neighbours — including a neighbour whose slug is a prefix of it.
+    #[test]
+    fn counts_one_book_out_of_the_index() {
+        let dir = indexed_root(
+            "count",
+            &[],
+            &["nes-book/01.md", "nes-book/02.md", "nes-book-notes/01.md", "ods/01.md"],
+            "/Users/x/books",
+        );
+        assert_eq!(indexed_file_count(&dir, "nes-book"), 2);
+        assert_eq!(indexed_file_count(&dir, "nes-book-notes"), 1);
+        assert_eq!(indexed_file_count(&dir, "absent"), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `_` is a LIKE wildcard. An unescaped slug would let one book count another.
+    #[test]
+    fn a_slug_is_matched_literally_not_as_a_pattern() {
+        let dir = indexed_root("like", &[], &["a-b/01.md", "a_b/01.md"], "/Users/x/books");
+        assert_eq!(indexed_file_count(&dir, "a_b"), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The failure this function exists for: a book converted while the daemon
     /// was stopped, which the watcher will never notice on its own.
     #[test]
@@ -560,7 +625,7 @@ mod tests {
         Index {
             root: PathBuf::from("/tmp/t"),
             port: 8801,
-            categories: vec![],
+            categories: Default::default(),
             chunks,
             index_bytes: 0,
             bm25,

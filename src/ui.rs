@@ -5,7 +5,7 @@
 //! moves the selection or re-reads the disk.
 
 use crate::discover::{self, health_label, human_bytes};
-use crate::model::{Bm25Health, DaemonState, Library, Source};
+use crate::model::{Bm25Health, Concern, DaemonState, Library, Source};
 use crate::{daemon, env, job};
 use anyhow::Result;
 use ratatui::DefaultTerminal;
@@ -108,19 +108,76 @@ pub fn run() -> Result<()> {
 /// Deliberately the same state machine the screen drives rather than a second
 /// implementation: a scheduled job and a keypress must not be able to disagree
 /// about what stopping a daemon means.
-pub fn headless(action: char, timeout: Duration) -> Result<String> {
+pub fn headless(action: Action, timeout: Duration) -> Result<String> {
     let mut app = App::new()?;
-    app.on_key(KeyEvent::new(KeyCode::Char(action), KeyModifiers::NONE))?;
+    app.on_key(KeyEvent::new(
+        KeyCode::Char(action.key()),
+        KeyModifiers::NONE,
+    ))?;
 
     let deadline = Instant::now() + timeout;
     while app.pending.is_some() && Instant::now() < deadline {
         app.poll_pending()?;
         std::thread::sleep(TICK);
     }
-    if app.pending.is_some() {
-        anyhow::bail!("did not settle within {}s", timeout.as_secs());
+    if let Some(p) = &app.pending {
+        // Say which phase it is stuck in. "did not settle" alone cannot tell
+        // "still loading the embedding model" from "the port is already held",
+        // and those want opposite responses from whoever reads it.
+        anyhow::bail!(
+            "{} did not settle within {}s — still {}",
+            action.label(),
+            timeout.as_secs(),
+            p.describe()
+        );
     }
     Ok(app.status)
+}
+
+/// A daemon action asked for without a terminal.
+///
+/// A `char` used to cross this boundary, which made the keymap the CLI's API:
+/// `on_key` ends in `_ => {}`, so an action the screen did not recognise started
+/// no transition, exited the wait immediately and was reported as success. An
+/// enum cannot name an action that does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Serve,
+    Stop,
+    Restart,
+}
+
+impl Action {
+    /// The key the screen binds this to. Kept here rather than at the call site so
+    /// that a rebinding cannot leave the CLI pressing a key that means something
+    /// else — the point of sharing the state machine is that the two agree.
+    fn key(self) -> char {
+        match self {
+            Action::Serve => 's',
+            Action::Stop => 'x',
+            Action::Restart => 'R',
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Action::Serve => "serve",
+            Action::Stop => "stop",
+            Action::Restart => "restart",
+        }
+    }
+}
+
+impl Pending {
+    /// The phase, for a message to someone who cannot see the screen.
+    fn describe(&self) -> &'static str {
+        match self {
+            Pending::FirstBuild { .. } => "building the index for the first time",
+            Pending::Restarting { .. } => "waiting for the old process to exit",
+            Pending::Stopping { .. } => "waiting for the process to exit",
+            Pending::Starting { .. } => "starting up — the embedding model loads slowly",
+        }
+    }
 }
 
 /// Draw one frame to an in-memory backend and return it as text, after feeding
@@ -193,6 +250,11 @@ struct App {
     /// Whether the book rows under the index are hidden. A 24-row terminal
     /// showing an attention pane has sixteen lines to spend.
     collapsed: bool,
+    /// Why the journal-mode guard could not do its job at the last spawn, if it
+    /// could not. Sticky rather than recomputed: it is a fact about a start that
+    /// already happened, and the consequence — a reindex dying with what looks
+    /// like disk failure — arrives long afterwards.
+    journal: Option<String>,
     /// The daemon this process spawned. Held only so it can be reaped: an exited
     /// child that is never waited on stays a zombie, and a zombie still answers
     /// `kill(pid, 0)`, which would stall every transition below.
@@ -221,6 +283,7 @@ impl App {
             log: Vec::new(),
             log_scroll: 0,
             collapsed: false,
+            journal: None,
             child: None,
         };
         app.rebuild_rows();
@@ -355,17 +418,21 @@ impl App {
         if self.collapsed == collapse {
             return;
         }
+        // No anchor to preserve: the rows are the index row followed by the books
+        // in a fixed order, so folding lands on the index row and unfolding starts
+        // from it — the only row a folded list has.
         self.collapsed = collapse;
-        if collapse {
-            self.selected = 0;
-        }
-        let anchor = self.rows.get(self.selected).map(|r| self.row_key(r));
+        self.selected = 0;
         self.rebuild_rows();
-        if let Some(anchor) = anchor
-            && let Some(i) = self.rows.iter().position(|r| self.row_key(r) == anchor)
-        {
-            self.selected = i;
-        }
+    }
+
+    /// Remember a journal-mode failure so the attention pane can show it, and
+    /// clear the note when a later start goes cleanly.
+    fn note_journal(&mut self, journal: daemon::Journal) {
+        self.journal = match journal {
+            daemon::Journal::Failed(why) => Some(why),
+            _ => None,
+        };
     }
 
     fn toggle_collapsed(&mut self) {
@@ -394,7 +461,8 @@ impl App {
         let fresh = ix.chunks.unwrap_or(0) == 0;
         let log_offset = daemon::log_len(&ix.root);
         match daemon::spawn(&ix.root, &self.env) {
-            Ok(child) => {
+            Ok((child, journal)) => {
+                self.note_journal(journal);
                 let pid = child.id();
                 self.child = Some(child);
                 if fresh {
@@ -543,7 +611,8 @@ impl App {
                 } else {
                     daemon::clear_stale_lock(&root, pid);
                     match daemon::spawn(&root, &self.env) {
-                        Ok(child) => {
+                        Ok((child, journal)) => {
+                            self.note_journal(journal);
                             let new_pid = child.id();
                             self.child = Some(child);
                             self.pending = Some(Pending::Starting {
@@ -759,7 +828,7 @@ impl App {
                 let s = &self.library.sources[*i];
                 // A book with no category is indexed but unreachable by name,
                 // which is the one thing that can still be wrong with one.
-                let addressable = self.library.index.categories.contains(&s.slug);
+                let addressable = self.library.index.addresses(&s.slug);
                 let meta = if addressable {
                     Line::styled(format!("{} f", s.files), Style::new().fg(DIM))
                 } else {
@@ -814,7 +883,7 @@ impl App {
 
     fn draw_detail(&self, f: &mut ratatui::Frame, area: Rect) {
         let lines = match self.selection() {
-            Some(Row::Book(i)) => self.source_detail(&self.library.sources[*i].slug),
+            Some(Row::Book(i)) => self.source_detail(&self.library.sources[*i]),
             _ => self.index_detail(),
         };
         // No border here. The tree's right edge already separates the two, and a
@@ -906,7 +975,7 @@ impl App {
             ));
         }
         for s in &self.library.sources {
-            let meta = if ix.categories.contains(&s.slug) {
+            let meta = if ix.addresses(&s.slug) {
                 Span::styled(
                     format!("{:>4} files  {:>6}", s.files, human_bytes(s.bytes)),
                     Style::new().fg(DIM),
@@ -922,18 +991,11 @@ impl App {
         out
     }
 
-    fn source_detail(&self, slug: &str) -> Vec<Line<'static>> {
-        let Some(s) = self.source(slug) else {
-            return vec![Line::styled(
-                format!("not present under {}", tilde(&self.library.root.join("sources"))),
-                Style::new().fg(Color::Red),
-            )];
-        };
-
+    fn source_detail(&self, s: &Source) -> Vec<Line<'static>> {
         // Every book under sources/ is indexed. What one can still lack is a
         // category, without which its chunks are filed under `general` and a
         // scoped search refuses its slug.
-        let addressable = self.library.index.categories.contains(&s.slug);
+        let addressable = self.library.index.addresses(&s.slug);
         vec![
             field(
                 "title",
@@ -959,10 +1021,6 @@ impl App {
         ]
     }
 
-    fn source(&self, slug: &str) -> Option<&Source> {
-        self.library.sources.iter().find(|s| s.slug == slug)
-    }
-
     /// Problems worth surfacing without being asked for them.
     fn attention_lines(&self) -> Vec<Line<'static>> {
         let mut out = Vec::new();
@@ -976,18 +1034,15 @@ impl App {
                 Style::new().fg(Color::Red),
             ));
         }
-        let ix = &self.library.index;
-        let h = ix.bm25_health();
-        if !matches!(h, Bm25Health::Ok | Bm25Health::Unknown) {
+        if let Some(why) = &self.journal {
             out.push(Line::styled(
-                format!(
-                    "bm25 {} against {} chunks; restart the daemon to rebuild it once",
-                    health_label(h),
-                    ix.chunks.unwrap_or(0)
-                ),
+                format!("{why} — a reindex may fail with (code: 522) disk I/O error"),
                 Style::new().fg(Color::Red),
             ));
         }
+        let ix = &self.library.index;
+        // A stale pidfile is the one concern the model cannot judge: mid-action it
+        // is expected rather than wrong, and `pending` is screen state.
         if let DaemonState::Stale { pid } = ix.daemon
             && self.pending.is_none()
         {
@@ -996,21 +1051,30 @@ impl App {
                 Style::new().fg(Color::Yellow),
             ));
         }
-        // Membership can no longer be wrong, but addressability still can: without
-        // a category mapping the daemon refuses the name and files the chunks under
-        // `general`. Whether it is currently in the index depends on the last build,
-        // so the warning states what is always true instead.
-        for s in self.library.unmapped_sources() {
-            out.push(Line::styled(
-                format!("{} — no category mapping; no scoped search can reach it", s.slug),
-                Style::new().fg(Color::Yellow),
-            ));
-        }
-        for s in self.library.sources.iter().filter(|s| s.files == 0) {
-            out.push(Line::styled(
-                format!("{} — no markdown; the conversion did not finish", s.slug),
-                Style::new().fg(Color::Yellow),
-            ));
+        for c in self.library.concerns() {
+            let (text, colour) = match c {
+                // Membership can no longer be wrong, but addressability still can:
+                // without a category mapping the daemon refuses the name and files
+                // the chunks under `general`. Whether it is currently in the index
+                // depends on the last build, so this states what is always true.
+                Concern::NoCategory(slug) => (
+                    format!("{slug} — no category mapping; no scoped search can reach it"),
+                    Color::Yellow,
+                ),
+                Concern::NoMarkdown(slug) => (
+                    format!("{slug} — no markdown; the conversion did not finish"),
+                    Color::Yellow,
+                ),
+                Concern::Bm25(h) => (
+                    format!(
+                        "bm25 {} against {} chunks; restart the daemon to rebuild it once",
+                        health_label(h),
+                        ix.chunks.unwrap_or(0)
+                    ),
+                    Color::Red,
+                ),
+            };
+            out.push(Line::styled(text, Style::new().fg(colour)));
         }
         out
     }
