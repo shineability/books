@@ -2,13 +2,15 @@
 //!
 //! It lives at the knowledge base root and names the interpreter that runs
 //! knowledge-rag. Keeping it out of the binary means relocating the venv is a
-//! one-line edit rather than a rebuild.
+//! one-line edit rather than a rebuild — which matters, because a venv hardcodes
+//! its own absolute path in `pyvenv.cfg` and in every shebang under `bin/`, so
+//! moving one means recreating it and repointing this file.
 
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// How to launch a corpus daemon.
+/// How to launch the daemon.
 #[derive(Debug, Clone)]
 pub struct Env {
     pub python: PathBuf,
@@ -19,7 +21,7 @@ impl Default for Env {
     fn default() -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         Self {
-            python: home.join("knowledge-rag/venv/bin/python"),
+            python: home.join("books/engine/bin/python"),
             module: "mcp_server.server".into(),
         }
     }
@@ -72,7 +74,7 @@ fn parse(raw: &str) -> Env {
 
 fn render(env: &Env) -> String {
     format!(
-        "# books — how to launch a corpus daemon.\n\
+        "# books — how to launch the daemon.\n\
          # Written automatically; edit freely, books only ever reads it after this.\n\
          python = {}\n\
          module = {}\n",
@@ -99,7 +101,7 @@ mod tests {
     fn overrides_only_what_it_names() {
         let env = parse("# a comment\n\nmodule = mcp_server.other\n");
         assert_eq!(env.module, "mcp_server.other");
-        assert!(env.python.ends_with("knowledge-rag/venv/bin/python"));
+        assert!(env.python.ends_with("books/engine/bin/python"));
     }
 
     #[test]

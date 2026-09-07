@@ -8,6 +8,7 @@
 use crate::mcp::Client;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -51,7 +52,6 @@ enum Update {
 }
 
 pub struct Job {
-    pub corpus: String,
     pub kind: Kind,
     pub started: Instant,
     pub progress: Progress,
@@ -61,9 +61,8 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn reindex(corpus: &str, port: u16, kind: Kind) -> Self {
+    pub fn reindex(port: u16, kind: Kind) -> Self {
         let (tx, rx) = channel();
-        let name = corpus.to_string();
         let ticks = tx.clone();
         thread::spawn(move || {
             let update = match reindex_blocking(port, kind, &|p| {
@@ -74,9 +73,7 @@ impl Job {
             };
             let _ = tx.send(update);
         });
-        let _ = &name;
         Self {
-            corpus: corpus.to_string(),
             kind,
             started: Instant::now(),
             progress: Progress {
@@ -117,7 +114,7 @@ impl Job {
     }
 }
 
-/// Ask a corpus daemon to reindex and block until it finishes, reporting each
+/// Ask the daemon to reindex and block until it finishes, reporting each
 /// poll to `on_progress`.
 ///
 /// The sink is a callback rather than a channel so the one poll loop serves both
@@ -161,7 +158,7 @@ pub fn reindex_blocking(port: u16, kind: Kind, on_progress: &dyn Fn(&Progress)) 
     }
 }
 
-/// Whether a corpus daemon is indexing right now.
+/// Whether the daemon is indexing right now.
 ///
 /// A stopped or unreachable daemon is not indexing, so this answers false rather
 /// than erroring: the caller wants to know if it is safe to start work, and no
@@ -224,9 +221,143 @@ fn summarise(result: Option<&Value>) -> String {
     parts.join(", ")
 }
 
+/// Block until the daemon's watcher has indexed every file of a newly converted
+/// book, or until `timeout`. Returns how many it saw.
+///
+/// `books add` does not index anything itself, and the tools that look like they
+/// are for that are both wrong for it. `reindex_documents {"force": true}` failed
+/// every attempt until the WAL journal-mode fix of 2026-09-07, and still depends
+/// on a patch a knowledge-rag upgrade would undo — the watcher does not.
+/// `add_document` **appends** rather than replaces, so
+/// calling it on a file the watcher has already picked up stores every chunk of
+/// that file twice — 268 rows for 134 distinct texts, invisible in any count and
+/// skewing every ranking the duplicated text matches.
+///
+/// The watcher gets the category right only if the mapping exists *before* the
+/// files are written, which is why `add_cmd` registers first and converts second.
+pub fn await_watcher(root: &Path, slug: &str, expected: usize, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    let mut seen = crate::discover::indexed_file_count(root, slug);
+    while seen < expected && Instant::now() < deadline {
+        thread::sleep(POLL);
+        seen = crate::discover::indexed_file_count(root, slug);
+    }
+    seen
+}
+
+/// Mark one book's markdown as changed, so the daemon's watcher reindexes exactly
+/// that book. Returns how many files were marked.
+///
+/// The watcher decides what to skip with `_unchanged_since_last_index`, which
+/// compares **mtime and size** — so bumping mtime is the whole trick, and every
+/// other book's files still match and are skipped. Unlike the forced reindex the
+/// incremental path also calls `_evict_stale_doc`, so the old chunks go before the
+/// new ones land: measured on grumpy-phpunit, 131 chunks before and 131 after,
+/// 131 of them distinct.
+///
+/// mtime is bumped by rewriting one byte with the value it already has, rather
+/// than pulling in a crate for `utimensat`. The write is a single byte and
+/// idempotent, so an interrupted one leaves the file byte-identical.
+pub fn touch_book(root: &Path, slug: &str) -> Result<usize> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let dir = root.join("sources").join(slug);
+    if !dir.is_dir() {
+        bail!("no book at {}", dir.display());
+    }
+    let mut marked = 0;
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "md") {
+            continue;
+        }
+        let mut f = std::fs::File::options().read(true).write(true).open(&path)?;
+        let mut first = [0u8; 1];
+        // An empty file has no byte to rewrite, and nothing to index either.
+        if f.read(&mut first)? == 1 {
+            f.seek(SeekFrom::Start(0))?;
+            f.write_all(&first)?;
+            f.flush()?;
+            marked += 1;
+        }
+    }
+    if marked == 0 {
+        bail!("no markdown under {}", dir.display());
+    }
+    Ok(marked)
+}
+
+/// Block until the watcher reports a completed incremental pass, or `timeout`.
+///
+/// Waits on the *log* rather than on a chunk count, because a reindexed book ends
+/// with the same number of files it started with — `indexed_file_count` is already
+/// satisfied before the pass begins and would return instantly.
+pub fn await_watcher_pass(dir: &Path, offset: u64, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(line) = crate::daemon::watcher_pass_since(dir, offset) {
+            return Some(line);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(POLL);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `sources/<slug>/` holding two markdown files and one non-markdown file.
+    fn book_at(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("kbtouch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("sources").join("a-book");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("01-one.md"), "## One (p. 3)\n\nbody\n").unwrap();
+        std::fs::write(dir.join("02-two.md"), "## Two (p. 9)\n\nbody\n").unwrap();
+        std::fs::write(dir.join("book.json"), "{}").unwrap();
+        root
+    }
+
+    /// The whole point: the file must look changed to `_unchanged_since_last_index`,
+    /// which compares mtime *and* size — so the size and the bytes must not move.
+    #[test]
+    fn marks_markdown_without_altering_it() {
+        let root = book_at("marks");
+        let f = root.join("sources/a-book/01-one.md");
+        let before = std::fs::read(&f).unwrap();
+        let before_mtime = std::fs::metadata(&f).unwrap().modified().unwrap();
+
+        // Coarse filesystem timestamps would make an immediate re-touch look equal.
+        thread::sleep(Duration::from_millis(1100));
+        assert_eq!(touch_book(&root, "a-book").unwrap(), 2);
+
+        let after = std::fs::read(&f).unwrap();
+        assert_eq!(before, after, "content must be byte-identical");
+        assert_eq!(before.len(), after.len(), "size must not move");
+        assert!(
+            std::fs::metadata(&f).unwrap().modified().unwrap() > before_mtime,
+            "mtime must advance or the watcher skips the file"
+        );
+    }
+
+    /// `book.json` is not indexed, so marking it would be a lie in the file count.
+    #[test]
+    fn counts_only_markdown() {
+        let root = book_at("count");
+        assert_eq!(touch_book(&root, "a-book").unwrap(), 2);
+    }
+
+    /// A typo must name the alternatives rather than silently doing nothing.
+    #[test]
+    fn refuses_a_book_that_is_not_there() {
+        let root = book_at("missing");
+        assert!(touch_book(&root, "no-such-book").is_err());
+    }
+
+
 
     #[test]
     fn reads_the_granular_counters() {

@@ -2,10 +2,11 @@
 
 use std::path::PathBuf;
 
-/// A converted body of markdown under `~/books/sources/<slug>/`.
+/// A converted book under `~/books/sources/<slug>/`.
 ///
-/// Sources are canonical: a corpus holds a *copy*, never a symlink, because the
-/// macOS file watcher does not descend into symlinked subtrees.
+/// These files *are* what the daemon indexes: `documents_dir` points straight at
+/// `sources/`, so converting a book is the whole of adding it. There is no
+/// mirrored copy to keep in step and no membership list to fall out of.
 #[derive(Debug, Clone)]
 pub struct Source {
     pub slug: String,
@@ -21,14 +22,22 @@ pub struct Source {
     pub author: Option<String>,
 }
 
-/// One corpus: a curated group of sources sharing an index and a daemon.
+/// The search engine: one config, one index, one daemon, rooted at `~/books`.
+///
+/// There is deliberately no plural. knowledge-rag is single-instance — one
+/// `BASE_DIR` holding one `config.yaml`, one documents tree and one `data/`
+/// (`config.py:75`) — so a second engine is a second root entirely, selected by
+/// `KNOWLEDGE_RAG_DIR`, and not something this tool arranges. The `corpora/`
+/// hierarchy that used to model several cost more in explanation than it ever
+/// returned in use.
 #[derive(Debug, Clone)]
-pub struct Corpus {
-    pub name: String,
-    pub dir: PathBuf,
+pub struct Index {
+    pub root: PathBuf,
     pub port: u16,
-    /// Source slugs listed in `sources.txt`, in file order.
-    pub sources: Vec<String>,
+    /// Categories the daemon will accept, from `category_mappings` in
+    /// `config.yaml`. A book missing from this list still gets indexed — filed
+    /// under `general` — and is then refused by every scoped search.
+    pub categories: Vec<String>,
     /// Chunks in `chroma.sqlite3`. `None` when the index has never been built.
     pub chunks: Option<usize>,
     /// Bytes under `data/` — the Chroma database plus metadata and lockfiles.
@@ -43,7 +52,7 @@ pub struct Corpus {
     pub daemon: DaemonState,
 }
 
-impl Corpus {
+impl Index {
     /// Whether BM25 holds one entry per chunk.
     ///
     /// knowledge-rag 4.8.5 double-populates BM25 when one process both builds and
@@ -96,28 +105,22 @@ pub enum DaemonState {
 pub struct Library {
     pub root: PathBuf,
     pub sources: Vec<Source>,
-    pub corpora: Vec<Corpus>,
+    pub index: Index,
 }
 
 impl Library {
-    /// Sources present on disk but listed in no corpus — converted but unused.
-    pub fn orphan_sources(&self) -> Vec<&Source> {
+    /// Books that are indexed but cannot be searched by name.
+    ///
+    /// This is what remains of the old "orphan source" check. Membership is no
+    /// longer a thing a book can lack — every directory under `sources/` is
+    /// indexed by definition — but *addressability* still is: without an entry in
+    /// `category_mappings` a book's chunks are filed under `general` and every
+    /// scoped search rejects its slug. That is the failure `books add` now
+    /// prevents, and this is how the screen reports it if it ever happens again.
+    pub fn unmapped_sources(&self) -> Vec<&Source> {
         self.sources
             .iter()
-            .filter(|s| !self.corpora.iter().any(|c| c.sources.contains(&s.slug)))
-            .collect()
-    }
-
-    /// Corpora naming a source that does not exist under `sources/`.
-    pub fn dangling_refs(&self) -> Vec<(&Corpus, &str)> {
-        self.corpora
-            .iter()
-            .flat_map(|c| {
-                c.sources
-                    .iter()
-                    .filter(|slug| !self.sources.iter().any(|s| &&s.slug == slug))
-                    .map(move |slug| (c, slug.as_str()))
-            })
+            .filter(|s| !self.index.categories.contains(&s.slug))
             .collect()
     }
 }

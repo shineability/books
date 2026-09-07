@@ -30,6 +30,7 @@ FRONT_START, FRONT_END = 0, 0
 INDEX_START = 0           # back-of-book index: not converted
 BODY_START = 0            # first PDF page of chapter 1
 CHAPTERS = 0              # outline items that are chapters; the rest are appendices
+CITATION = "printed"      # "printed" folio, or "pdf" when the book prints none
 CODE_NOTE = None          # optional "> Working code ..." line, may contain {nn}
 CODE_NOTE_RANGE = (0, 0)
 
@@ -74,7 +75,18 @@ class Typography:
         self.footer_cut = 10**6    # y below which only folios and watermarks live
         self.page_height = 1000
         self.body_left = None      # x of the text column, measured across the book
+        self.line_pitch = 0        # modal baseline-to-baseline distance of body text
         self.overrides = {}        # "family" or "family@size" -> role
+
+    @property
+    def para_gap(self):
+        """Vertical distance that separates paragraphs rather than lines.
+
+        Books set paragraph leading at a clear multiple of line leading — this one
+        measures 27 and 54, nothing between — so anything above ~1.35x the pitch is
+        a break. Falls back to the old fixed value when the pitch cannot be measured.
+        """
+        return round(self.line_pitch * 1.35) if self.line_pitch else 26
 
     def role_override(self, fam, size):
         return self.overrides.get(f"{fam}@{size}") or self.overrides.get(fam)
@@ -177,6 +189,21 @@ def measure(raw_pages, overrides=None):
     if body_x:
         typo.body_left = body_x.most_common(1)[0][0]
 
+    # A paragraph break is a vertical gap, and "gap" only means anything relative to
+    # the book's own leading. A fixed threshold is a threshold in someone else's
+    # units: 26 was right for 15pt books setting 19-20px pitch, and read every line
+    # of an 18pt book at 27px pitch as its own paragraph — the text came out one
+    # sentence-fragment per line, hyphens unjoined, unsearchable. Measure instead.
+    pitches = Counter()
+    for _num, (_h, page_spans) in raw_pages.items():
+        tops = sorted({sp["top"] for sp in page_spans
+                       if (sp["fam"], sp["size"]) == (typo.body_fam, typo.body_size)})
+        for a, b in zip(tops, tops[1:]):
+            if 0 < b - a < 80:
+                pitches[b - a] += 1
+    if pitches:
+        typo.line_pitch = pitches.most_common(1)[0][0]
+
     body_tops = sorted(t for (fam, size), tops in positions.items()
                        if (fam, size) == (typo.body_fam, typo.body_size)
                        for t in tops)
@@ -218,6 +245,13 @@ def classify(sp, typo):
     if (fam, size) in typo.mono:
         return "code"
     if fam in typo.dingbat:
+        return "bullet"
+    # A span that is nothing but a glyph is a list marker, whatever face drew it.
+    # The dingbat test is a family test, so it cannot see a marker set in the body
+    # face — Refactoring.Guru uses a section sign for its entry markers. Those read
+    # as prose hanging 32px into the margin, which then captured the text column for
+    # the whole page and made every real line an indented first line.
+    if LONE_GLYPH.match(txt.strip()):
         return "bullet"
 
     # Captions and listing labels announce themselves in words. Every publisher
@@ -262,14 +296,16 @@ def read_raw(xml_path):
             spec = fonts.get(t.get("font"))
             if not spec:
                 continue
-            txt = unicodedata.normalize("NFC", "".join(t.itertext())).replace("\u00a0", " ").rstrip()
+            raw = unicodedata.normalize("NFC", "".join(t.itertext())).replace("\u00a0", " ")
+            txt = raw.rstrip()
             if not txt.strip():
                 continue
             size, fam, color = spec
             top, left = int(t.get("top")), int(t.get("left"))
             width, height = int(t.get("width")), int(t.get("height"))
             spans.append(dict(top=top, left=left, right=left + width, size=size,
-                              centre=top + height / 2, fam=fam, color=color, text=txt))
+                              centre=top + height / 2, fam=fam, color=color, text=txt,
+                              tail=raw != txt))
         pages[int(page.get("number"))] = (int(page.get("height")), spans)
     return pages
 
@@ -334,7 +370,13 @@ def build_lines(spans):
         elif "sidebar" in kinds:
             kind = "sidebar"
         else:
-            kind = max(set(kinds), key=kinds.count) if kinds else "code"
+            # dict.fromkeys, not set: a row whose spans tie on count had its kind
+            # decided by set iteration order, which Python randomises per process
+            # for strings -- the same PDF converted to different bytes depending
+            # on PYTHONHASHSEED, which made the byte-identical regression gate
+            # probabilistic rather than a check. Ties now go to the leftmost span,
+            # the row already being sorted by x.
+            kind = max(dict.fromkeys(kinds), key=kinds.count) if kinds else "code"
 
         # A row whose leftmost span is the bullet glyph is a list item, whatever the
         # width vote said. Manning sets the glyph and its label on one baseline, so
@@ -347,7 +389,7 @@ def build_lines(spans):
         if kind == "code":
             body = [s for s in body if s["kind"] == "code"]
 
-        parts, prev_right = [], None
+        parts, prev_right, prev_tail = [], None, False
         for s in body:
             gap = None if prev_right is None else s["left"] - prev_right
             if gap is not None:
@@ -356,6 +398,13 @@ def build_lines(spans):
                 elif gap > 24:
                     parts.append("   ")         # table cell / column break
                 elif gap > 2:
+                    parts.append(" ")
+                elif prev_tail and not s["text"][:1].isspace():
+                    # poppler keeps the space that ends a word INSIDE the span when
+                    # the next word changes font, so the two butt together at gap 0:
+                    # 'dents elected him as ' + 'Teacher of the Year'. The rstrip in
+                    # spans() drops that space and the gap test cannot see it, which
+                    # invented 'asTeacher' -- a word no query will ever match.
                     parts.append(" ")
             txt = s["text"]
             if kind != "code" and s["kind"] == "code":
@@ -367,6 +416,7 @@ def build_lines(spans):
                 parts.append(" ")
             parts.append(txt)
             prev_right = s["right"]
+            prev_tail = s.get("tail", False)
         text = "".join(parts).rstrip()
         lines.append(dict(top=body[0]["top"], kind=kind, text=text,
                           left=body[0]["left"], notes=notes,
@@ -377,8 +427,15 @@ def build_lines(spans):
 # ---------------------------------------------------------------- markdown
 # Wingdings2 renders its bullet as U+00A1; other Manning titles use U+2022 or the
 # private-use glyphs, so strip any run of them from the head of a bullet label.
-BULLET_GLYPHS = re.compile(r"^[\u00a1\u2022\u25aa\u25cf\u25a0\u2023\u2043"
+BULLET_GLYPHS = re.compile(r"^[\u00a7\u00a1\u2022\u25aa\u25cf\u25a0\u2023\u2043"
                            r"\ue000-\uf8ff\s]+")
+
+# A whole span that is one of these and nothing else. Kept separate from the strip
+# pattern above, which removes a leading run from a label that follows it.
+LONE_GLYPH = re.compile(r"^[\u00a7\u00a1\u2022\u25aa\u25cf\u25a0\u2023\u2043"
+                        r"\ue000-\uf8ff]$")
+# A numbered list item's marker hangs into the margin, left of the text column.
+LIST_MARKER = re.compile(r"^\d{1,2}[.)]\s")
 
 OUTLINE_LABEL_RE = re.compile(r"^\s*(?:chapter|appendix|part)\s*[\w.]*\s*[:.\u2014-]?\s*", re.I)
 SECT_RE = re.compile(r"^(\d+\.\d+(?:\.\d+)?)\s+(.*)$")
@@ -527,7 +584,7 @@ def _same_title(text, title):
     return bool(head) and (head == chap or (len(head) > 8 and chap.endswith(head)))
 
 
-def convert(pages, first, last, title, subtitle_lines, body_face=None):
+def convert(pages, first, last, title, subtitle_lines, body_face=None, para_gap=26):
     e = Emitter()
     e.out += [f"# {title}", ""] + subtitle_lines + [""]
     prev_bottom = None
@@ -538,11 +595,21 @@ def convert(pages, first, last, title, subtitle_lines, body_face=None):
         # other prose is a bullet label in a different face at x=162 would
         # otherwise set the column there, and every real prose line at x=171
         # would read as an indented first line and start its own paragraph.
+        # A numbered list item hangs its marker left of the column, and one such
+        # line drags the minimum out from under every real line on the page: at
+        # x=51 against a column at x=85, all 22 lines read as indented first lines
+        # and the page came out one fragment per line, hyphens unjoined. Markers
+        # do not vote. Excluding them cannot change a page that has no list, which
+        # is why this is narrower than voting the column by mode — that merged
+        # paragraphs in a book whose indents happened to outnumber its flush lines.
         prose_lefts = [l["left"] for l in lines
-                       if l["kind"] == "prose" and l.get("face") == body_face]
+                       if l["kind"] == "prose" and l.get("face") == body_face
+                       and not LIST_MARKER.match(l["text"])]
         body_left = min(prose_lefts) if prose_lefts else None
         n = p - PAGE_OFFSET
-        book_page = f"p. {n}" if n >= 1 else f"PDF p. {p}"   # front matter is roman-numbered
+        # Front matter is roman-numbered, so it has no arabic folio to cite; a book
+        # that prints no folio at all is in that position on every page.
+        book_page = f"p. {n}" if n >= 1 and CITATION == "printed" else f"PDF p. {p}"
         for ln in lines:
             # paragraph break on a vertical gap or an indented first line
             if ln["kind"] == "prose" and e.para:
@@ -560,10 +627,10 @@ def convert(pages, first, last, title, subtitle_lines, body_face=None):
                     # paragraph that follows returns to the text column.
                     if bullet_left is not None and ln["left"] < bullet_left - 4:
                         e.flush_para()
-                    elif gap > 26:
+                    elif gap > para_gap:
                         e.flush_para()
-                elif gap > 26 or (body_left is not None
-                                  and ln["left"] > body_left + 6):
+                elif gap > para_gap or (body_left is not None
+                                        and ln["left"] > body_left + 6):
                     e.flush_para()
             if ln["kind"] in ("head1", "head2") and _same_title(ln["text"], title):
                 continue
@@ -594,7 +661,7 @@ def load_profile(path, xml_path=None):
     to the PDF page, and how many outline items are chapters rather than appendices.
     """
     global OUT, DEFAULT_PDF, PAGE_OFFSET, FRONT_START, FRONT_END
-    global INDEX_START, BODY_START, CHAPTERS, CODE_NOTE, CODE_NOTE_RANGE
+    global INDEX_START, BODY_START, CHAPTERS, CODE_NOTE, CODE_NOTE_RANGE, CITATION
     with open(path) as fh:
         prof = json.load(fh)
     DEFAULT_PDF = os.path.expanduser(prof["pdf"])
@@ -618,6 +685,8 @@ def load_profile(path, xml_path=None):
     INDEX_START = prof["index_start"]
     BODY_START = prof["body_start"]
     CHAPTERS = prof["chapters"]
+    # A book with no printed folio cites its PDF page, and says which it is.
+    CITATION = prof.get("citation", prof.get("_derived", {}).get("citation", "printed"))
     CODE_NOTE = prof.get("code_note")
     CODE_NOTE_RANGE = tuple(prof.get("code_note_range", (0, 0)))
     if not os.path.isfile(DEFAULT_PDF):
@@ -638,27 +707,34 @@ def main():
     os.makedirs(out, exist_ok=True)
     xml_path = os.path.join(out, "_book.xml")
     print(f"[1/4] pdftohtml -xml  {pdf}")
-    with open(xml_path, "wb") as fh:
-        subprocess.run(["pdftohtml", "-xml", "-i", "-stdout", pdf], stdout=fh, check=True,
-                       stderr=subprocess.DEVNULL)
+    _derive.pdf_to_xml(pdf, xml_path)
     prof = load_profile(sys.argv[1], xml_path)
 
     print("[2/4] measuring typography and parsing spans")
     pages, typo = load_pages(xml_path, prof.get("font_roles"), prof.get("watermark"))
     print(f"       body {typo.body_fam} @{typo.body_size}  "
           f"headings {typo.heading_sizes}  mono {len(typo.mono)}  "
-          f"dingbat {sorted(typo.dingbat)}  body band {typo.header_cut}-{typo.footer_cut}")
+          f"dingbat {sorted(typo.dingbat)}  body band {typo.header_cut}-{typo.footer_cut}\n"
+          f"       line pitch {typo.line_pitch} -> paragraph gap > {typo.para_gap}")
 
-    # chapter boundaries from the PDF's own bookmark outline
+    # chapter boundaries from the PDF's own bookmark outline, where there is one
     root = ET.parse(xml_path).getroot()
     tops = []
-    for ch in root.find("outline"):
+    for ch in (root.find("outline") or ()):
         if ch.tag == "item" and ch.get("page"):
             tops.append((int(ch.get("page")), (ch.text or "").strip()))
     tops = sorted(t for t in tops if t[0] >= BODY_START and t[0] < INDEX_START)
 
-    units = [("00-front-matter", "Front matter: foreword, preface, about this book",
-              FRONT_START, FRONT_END)]
+    # A PDF with no outline has nothing to cut it into chapters with, so it
+    # converts as a single unit spanning whatever range the profile gives. That
+    # unit must not be called front matter: the name is emitted as the file's
+    # own `# ` heading, so every chunk in the book would carry a false one.
+    if tops:
+        units = [("00-front-matter", "Front matter: foreword, preface, about this book",
+                  FRONT_START, FRONT_END)]
+    else:
+        title = prof.get("title") or prof["slug"]
+        units = [("01-" + slug(title), title, FRONT_START, FRONT_END)]
     for i, (page, title) in enumerate(tops):
         end = tops[i + 1][0] - 1 if i + 1 < len(tops) else INDEX_START - 1
         # Some books' bookmark outlines carry a bare title ("Move and shoot"),
@@ -685,7 +761,7 @@ def main():
         if CODE_NOTE and n and CODE_NOTE_RANGE[0] <= int(n.group(1)) <= CODE_NOTE_RANGE[1]:
             meta.append(CODE_NOTE.format(nn=n.group(1)))
         body, figs, lists = convert(pages, first, last, heading, meta,
-                                    (typo.body_fam, typo.body_size))
+                                    (typo.body_fam, typo.body_size), typo.para_gap)
         with open(os.path.join(OUT, name + ".md"), "w") as fh:
             fh.write(body)
         all_figs += figs

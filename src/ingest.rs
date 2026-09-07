@@ -2,7 +2,7 @@
 //!
 //! The conversion itself is Python — `bind/bind.py` measures a book's typography
 //! and writes markdown. This module owns the orchestration around it: derive a
-//! profile, run the converter, mirror the result into a corpus, reindex.
+//! profile, run the converter into `sources/`, register its category, rebuild.
 //!
 //! The split is deliberate. Rust never parses a PDF; every piece of knowledge
 //! about page geometry lives on the Python side, where it can be tested against
@@ -34,6 +34,15 @@ pub struct Profile {
     /// Outline entries that are neither front matter nor labelled. Each one is a
     /// chapter the converter will not emit, so a non-empty list means trouble.
     pub unlabelled: Vec<String>,
+    /// How the book was cut into files: `outline-labelled` when the outline or
+    /// the printed opening pages said which entry is a chapter, or
+    /// `outline-unlabelled` when nothing did and the outline was taken at face
+    /// value. The second is a working fallback, not a failure — but it is a
+    /// guess, and a guess that is never shown is a guess nobody checks.
+    pub segmentation: String,
+    /// `printed` when a folio was found, `pdf` when the book prints none and a
+    /// citation therefore names the PDF page.
+    pub citation: String,
 }
 
 impl Profile {
@@ -60,11 +69,27 @@ impl Profile {
         if self.chapters == 0 {
             out.push("no chapters found — page citations and file names will be wrong".into());
         }
-        if self.confidence < 0.35 {
+        // Measured against every page, not only the pages that managed to vote: a
+        // healthy book lands at 0.89-0.99, so a book under half is one whose folios
+        // mostly did not extract, and its offset rests on very little.
+        if self.confidence < 0.5 {
             out.push(format!(
-                "only {:.0}% of page numbers agree on the offset — citations may be off",
+                "only {:.0}% of pages agree on the offset — citations may be off",
                 self.confidence * 100.0
             ));
+        }
+        if self.segmentation == "outline-unlabelled" {
+            out.push(format!(
+                "nothing labelled a chapter — all {} outline entries were taken in order, \
+                 the last {} as appendices; check that split",
+                self.chapters + self.appendices,
+                self.appendices
+            ));
+        }
+        if self.citation == "pdf" {
+            out.push(
+                "this book prints no page numbers — citations will read (PDF p. N)".into(),
+            );
         }
         if self.body_pages() < 10 {
             out.push(format!("only {} body pages detected", self.body_pages()));
@@ -120,6 +145,10 @@ fn parse_profile(stdout: &str, pdf: &Path) -> Result<Profile> {
         index_start: num("index_start").unwrap_or(0),
         chapters: num("chapters").unwrap_or(0) as usize,
         appendices: num("appendices").unwrap_or(0) as usize,
+        segmentation: v.get("segmentation").and_then(Value::as_str)
+            .unwrap_or("outline-labelled").to_string(),
+        citation: v.get("citation").and_then(Value::as_str)
+            .unwrap_or("printed").to_string(),
         unlabelled: v["unlabelled"]
             .as_array()
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
@@ -139,7 +168,21 @@ pub fn source_dir(kb_root: &Path, slug: &str) -> PathBuf {
 /// gets corrected.
 pub fn convert(kb_root: &Path, p: &Profile) -> Result<ConvertReport> {
     let dir = source_dir(kb_root, &p.slug);
-    std::fs::create_dir_all(&dir)
+    // Converting into `sources/` *is* enrolling, so a conversion that dies partway
+    // leaves a directory holding a profile and poppler's XML but no markdown —
+    // and that half-book is then listed as a source with nothing in it. Undo our
+    // own mess, but never a directory that was already there: a re-conversion of
+    // an existing book must not delete its markdown because bind.py failed.
+    let ours = !dir.exists();
+    let result = convert_into(&dir, p);
+    if result.is_err() && ours {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+fn convert_into(dir: &Path, p: &Profile) -> Result<ConvertReport> {
+    std::fs::create_dir_all(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
 
     let profile_path = dir.join("book.json");
@@ -167,7 +210,7 @@ pub fn convert(kb_root: &Path, p: &Profile) -> Result<ConvertReport> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    parse_convert(&String::from_utf8_lossy(&out.stdout), dir)
+    parse_convert(&String::from_utf8_lossy(&out.stdout), dir.to_path_buf())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,13 +245,12 @@ fn parse_convert(stdout: &str, dir: PathBuf) -> Result<ConvertReport> {
     })
 }
 
-/// Add a slug to a corpus's `sources.txt` if it is not already listed.
 /// Register `slug` as a category the daemon will accept, in `config.yaml`.
 ///
-/// Being listed in `sources.txt` gets a book copied and indexed; it does not make
-/// it *addressable*. knowledge-rag validates `category` against
+/// Converting a book into `sources/` gets it indexed; it does not make it
+/// *addressable*. knowledge-rag validates `category` against
 /// `category_mappings` and rejects anything absent, and files chunks it cannot
-/// map under `general`. A book enrolled without this is therefore indexed,
+/// map under `general`. A book added without this is therefore indexed,
 /// findable by an unscoped search, and refused by the scoped search that the
 /// whole category design exists to serve — which is exactly what happened to
 /// object-design-style-guide: 634 chunks tagged `general`, and
@@ -268,22 +310,6 @@ pub fn register_category(corpus_dir: &Path, slug: &str) -> Result<bool> {
     Ok(written)
 }
 
-pub fn enrol(corpus_dir: &Path, slug: &str) -> Result<bool> {
-    let path = corpus_dir.join("sources.txt");
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
-    if current.lines().any(|l| l.trim() == slug) {
-        return Ok(false);
-    }
-    let mut next = current;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
-    }
-    next.push_str(slug);
-    next.push('\n');
-    std::fs::write(&path, next).with_context(|| format!("writing {}", path.display()))?;
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,7 +326,29 @@ mod tests {
             chapters: 16,
             appendices: 3,
             unlabelled: vec![],
+            segmentation: "outline-labelled".into(),
+            citation: "printed".into(),
         }
+    }
+
+    #[test]
+    fn an_unlabelled_outline_says_so_rather_than_passing_silently() {
+        // The fallback empties `unlabelled`, which used to be the only thing
+        // that spoke up. Without this the strongest guess in the pipeline is
+        // also the quietest.
+        let mut p = profile();
+        p.segmentation = "outline-unlabelled".into();
+        let c = p.concerns();
+        assert_eq!(c.len(), 1);
+        assert!(c[0].contains("nothing labelled a chapter"));
+        assert!(c[0].contains("19 outline entries"));
+    }
+
+    #[test]
+    fn a_book_with_no_printed_folio_says_which_page_it_cites() {
+        let mut p = profile();
+        p.citation = "pdf".into();
+        assert!(p.concerns().iter().any(|c| c.contains("(PDF p. N)")));
     }
 
     #[test]
@@ -336,10 +384,10 @@ mod tests {
 
     #[test]
     fn both_books_measured_today_clear_the_bar() {
-        // 0.6 on the NES book and 0.6 on Object Design Style Guide: the rest of
-        // the votes are roman-numbered front matter, not disagreement.
+        // 0.93 on the NES book and 0.92 on Object Design Style Guide: the pages
+        // that do not agree are roman-numbered front matter, not disagreement.
         let mut ods = profile();
-        ods.confidence = 0.6;
+        ods.confidence = 0.92;
         ods.chapters = 11;
         ods.appendices = 1;
         assert!(ods.concerns().is_empty());
@@ -368,30 +416,6 @@ mod tests {
         assert!(p.concerns().is_empty());
     }
 
-    #[test]
-    fn enrolling_is_idempotent() {
-        let dir = std::env::temp_dir().join(format!("books-enrol-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("sources.txt"), "nes-book\n").unwrap();
-        assert!(!enrol(&dir, "nes-book").unwrap());
-        assert!(enrol(&dir, "ods").unwrap());
-        let txt = std::fs::read_to_string(dir.join("sources.txt")).unwrap();
-        assert_eq!(txt, "nes-book\nods\n");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn enrolling_repairs_a_file_with_no_trailing_newline() {
-        let dir = std::env::temp_dir().join(format!("books-enrol2-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("sources.txt"), "nes-book").unwrap();
-        assert!(enrol(&dir, "ods").unwrap());
-        assert_eq!(
-            std::fs::read_to_string(dir.join("sources.txt")).unwrap(),
-            "nes-book\nods\n"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
 
     /// A corpus config, shaped like the real one: the mapping block is followed
     /// by a comment and another key, and both have to survive.

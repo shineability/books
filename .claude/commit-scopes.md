@@ -7,11 +7,10 @@ would look under to find it, not every module the diff happens to touch.
 | Scope | Covers |
 |---|---|
 | `bind` | The PDF → Markdown converter: `bind/bind.py`, `derive.py`, `inspect_pdf.py`, and its invariant tests |
-| `ingest` | Adding a book: profile derivation, conversion orchestration, enrolling a source in a corpus |
-| `discover` | Reading the knowledge base off disk — `config.yaml`, `sources.txt`, chunk counts from `chroma.sqlite3` |
-| `daemon` | Corpus daemon lifecycle: start, stop, restart, pidfiles, health probing |
+| `ingest` | Adding a book: profile derivation, conversion orchestration, registering its category |
+| `discover` | Reading the knowledge base off disk — `config.yaml`, `sources/`, chunk counts from `chroma.sqlite3` |
+| `daemon` | Daemon lifecycle: start, stop, restart, pidfiles, health probing |
 | `mcp` | The JSON-RPC client that talks to a running daemon |
-| `sync` | Mirroring `sources/` into a corpus's `documents/` |
 | `job` | Background work and progress reporting — reindex, full rebuild |
 | `ui` | The ratatui screen: panes, keymap, rendering |
 | `cli` | Subcommands, argument parsing, help text |

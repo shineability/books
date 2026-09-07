@@ -54,5 +54,5 @@ on structure, or on a single word, never on a sentence from the book.
   compiled from. Moving the checkout after installing breaks `books add` while
   every other subcommand keeps working; `BOOKS_BIND` overrides the path.
 - **`BOOKS_ROOT` redirects the data root.** Use it to exercise anything that
-  writes — `add`, `sync` — against a throwaway directory rather than the real
+  writes — `add`, `rebuild` — against a throwaway directory rather than the real
   knowledge base.

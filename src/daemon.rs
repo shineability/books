@@ -7,7 +7,7 @@
 use crate::env::Env;
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -16,6 +16,71 @@ use std::process::{Child, Command, Stdio};
 
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
+
+/// The only journal mode Chroma's SQLite may be in. See [`pin_journal_mode`].
+const JOURNAL_MODE: &str = "delete";
+
+/// What [`pin_journal_mode`] found and did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Journal {
+    /// Already `delete`. The overwhelmingly common case.
+    Pinned,
+    /// No database yet. Chroma creates one in `delete` mode, so nothing to do.
+    Absent,
+    /// Was in the named mode and has been put back to `delete`.
+    Repinned(String),
+    /// Could not be read or changed, with why. Never silently swallowed — a
+    /// database left in WAL breaks reindex in a way that reads as disk failure.
+    Failed(String),
+}
+
+/// Force Chroma's SQLite into `delete` journal mode before the daemon can touch it.
+///
+/// Chroma never sets `journal_mode` itself — not in the Python package, not in its
+/// `rust/sqlite/src/config.rs` — so it assumes SQLite's default and opens an
+/// unconfigured pool against whatever mode the file happens to be in: ten
+/// connections plus a background compactor, while pinning its *in-memory* branch to
+/// one connection. Under WAL those pooled readers hold snapshots as checkpoints
+/// relocate frames, and compaction dies with `SQLITE_IOERR_SHORT_READ` —
+/// `Error in compaction: Error purging logs`, then `(code: 522) disk I/O error` on
+/// every file after it. Measured 2026-09-07, one identical 45-file reindex:
+/// `wal` → 0 indexed / 45 errors; `delete` → 45 indexed / 0 errors.
+///
+/// knowledge-rag's `_enable_wal_mode` is what set WAL. It is patched in place, but
+/// that patch lives in site-packages: `pip install -U knowledge-rag` restores it,
+/// and the restored function re-applies WAL on every start, so the bug returns by
+/// itself rather than merely losing a safeguard. This guard is the half that lives
+/// in version control — whatever the engine does, the database is `delete` before
+/// python is allowed to open it.
+///
+/// In practice this is a two-state check: of SQLite's journal modes only WAL is
+/// recorded in the file header, so WAL is the only one that can survive to be found
+/// here. Only safe at this moment because the daemon is down — SQLite refuses to
+/// leave WAL while another connection holds the database.
+pub fn pin_journal_mode(dir: &Path) -> Journal {
+    let db = dir.join("data/chroma_db/chroma.sqlite3");
+    if !db.is_file() {
+        return Journal::Absent;
+    }
+    let conn = match rusqlite::Connection::open(&db) {
+        Ok(c) => c,
+        Err(e) => return Journal::Failed(format!("opening {}: {e}", db.display())),
+    };
+    let current: String = match conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)) {
+        Ok(m) => m,
+        Err(e) => return Journal::Failed(format!("reading journal_mode: {e}")),
+    };
+    if current.eq_ignore_ascii_case(JOURNAL_MODE) {
+        return Journal::Pinned;
+    }
+    // `PRAGMA journal_mode=X` returns the resulting mode, so this sets and verifies
+    // in one statement. It fails rather than lies if another connection is open.
+    match conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0)) {
+        Ok(now) if now.eq_ignore_ascii_case(JOURNAL_MODE) => Journal::Repinned(current),
+        Ok(now) => Journal::Failed(format!("asked for {JOURNAL_MODE}, got {now}")),
+        Err(e) => Journal::Failed(format!("setting journal_mode: {e}")),
+    }
+}
 
 /// Launch a corpus daemon and record its pid.
 ///
@@ -31,6 +96,27 @@ pub fn spawn(dir: &Path, env: &Env) -> Result<Child> {
         .append(true)
         .open(dir.join("daemon.log"))
         .with_context(|| format!("opening {}/daemon.log", dir.display()))?;
+
+    // Before python opens the database, not after. Logged into daemon.log so it
+    // sits beside the engine's own startup lines rather than needing a caller.
+    match pin_journal_mode(dir) {
+        Journal::Pinned | Journal::Absent => {}
+        Journal::Repinned(was) => {
+            let _ = writeln!(
+                &log,
+                "[BOOKS] chroma.sqlite3 was in {was} journal mode; pinned back to \
+                 {JOURNAL_MODE} (WAL breaks Chroma's connection pool)"
+            );
+        }
+        Journal::Failed(why) => {
+            let _ = writeln!(
+                &log,
+                "[BOOKS] could not pin chroma.sqlite3 to {JOURNAL_MODE} journal mode: \
+                 {why} -- reindex may fail with (code: 522) disk I/O error"
+            );
+        }
+    }
+
     let errlog = log.try_clone()?;
 
     let child = Command::new(&env.python)
@@ -166,6 +252,21 @@ pub fn indexed_since(dir: &Path, offset: u64) -> bool {
         .any(|l| l.contains("Indexed ") && l.contains(" documents with"))
 }
 
+/// The watcher's completion line, if it has finished a pass since `offset`.
+///
+/// The daemon reports an incremental pass as
+/// `[WATCHER] Auto-reindexed: 0 new, 10 updated, 0 deleted`, and only when
+/// something actually changed. Matching on the prefix rather than the counts keeps
+/// this true for a pass that adds files as well as one that updates them.
+pub fn watcher_pass_since(dir: &Path, offset: u64) -> Option<String> {
+    let raw = fs::read(dir.join("daemon.log")).ok()?;
+    let offset = (offset as usize).min(raw.len());
+    String::from_utf8_lossy(&raw[offset..])
+        .lines()
+        .find(|l| l.contains("[WATCHER] Auto-reindexed:"))
+        .map(|l| l.trim().to_string())
+}
+
 /// The last `lines` lines of the daemon log.
 ///
 /// Reads a window off the end rather than the whole file. The log is appended to
@@ -255,5 +356,93 @@ mod tests {
     #[test]
     fn alive_reports_the_current_process() {
         assert!(alive(std::process::id()));
+    }
+
+    /// The log accumulates forever, so a pass from an hour ago must not be read as
+    /// the one `books reindex <slug>` is waiting for. Same reasoning as
+    /// `indexed_since`, and the same failure if it is got wrong: an instant,
+    /// wrong "done".
+    #[test]
+    fn a_watcher_pass_is_only_seen_past_the_offset() {
+        let dir = std::env::temp_dir().join(format!("kbwatch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("daemon.log");
+
+        fs::write(&log, "[WATCHER] Auto-reindexed: 4 new, 0 updated, 0 deleted\n").unwrap();
+        let offset = log_len(&dir);
+        assert_eq!(watcher_pass_since(&dir, offset), None, "stale pass must not count");
+
+        let mut f = fs::File::options().append(true).open(&log).unwrap();
+        writeln!(f, "[WATCHER] 10 file(s) changed, starting incremental reindex...").unwrap();
+        assert_eq!(watcher_pass_since(&dir, offset), None, "started is not finished");
+
+        writeln!(f, "[WATCHER] Auto-reindexed: 0 new, 10 updated, 0 deleted").unwrap();
+        assert_eq!(
+            watcher_pass_since(&dir, offset).as_deref(),
+            Some("[WATCHER] Auto-reindexed: 0 new, 10 updated, 0 deleted")
+        );
+    }
+
+    /// A corpus root with a Chroma database in `mode`, at the path `spawn` expects.
+    fn corpus_in(mode: &str, name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kbjournal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let db_dir = dir.join("data/chroma_db");
+        fs::create_dir_all(&db_dir).unwrap();
+        let conn = rusqlite::Connection::open(db_dir.join("chroma.sqlite3")).unwrap();
+        conn.query_row(&format!("PRAGMA journal_mode={mode}"), [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap();
+        conn.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
+        dir
+    }
+
+    fn mode_of(dir: &Path) -> String {
+        let conn =
+            rusqlite::Connection::open(dir.join("data/chroma_db/chroma.sqlite3")).unwrap();
+        conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap()
+    }
+
+    /// The case that matters: an upgrade restores knowledge-rag's `_enable_wal_mode`,
+    /// it flips the database to WAL, and the next start must undo that before python
+    /// opens it. Without this the reindex fails as `(code: 522) disk I/O error`.
+    #[test]
+    fn repins_a_wal_database_to_delete() {
+        let dir = corpus_in("WAL", "wal");
+        assert_eq!(pin_journal_mode(&dir), Journal::Repinned("wal".into()));
+        assert_eq!(mode_of(&dir), "delete");
+    }
+
+    /// Idempotent, so it can run on every single start without churning the file.
+    #[test]
+    fn leaves_a_delete_database_alone() {
+        let dir = corpus_in("DELETE", "delete");
+        assert_eq!(pin_journal_mode(&dir), Journal::Pinned);
+        assert_eq!(pin_journal_mode(&dir), Journal::Pinned);
+        assert_eq!(mode_of(&dir), "delete");
+    }
+
+    /// A corpus that has never been indexed is a normal state, not a failure —
+    /// and Chroma creates the database in `delete` mode anyway.
+    #[test]
+    fn says_absent_when_there_is_no_database_yet() {
+        let dir = std::env::temp_dir().join(format!("kbjournal-none-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(pin_journal_mode(&dir), Journal::Absent);
+    }
+
+    /// Why the guard only ever has WAL to catch: of SQLite's journal modes only
+    /// WAL is recorded in the file header. DELETE, TRUNCATE and PERSIST are
+    /// per-connection, so a database another process set to TRUNCATE reads back as
+    /// `delete` here and needs no correction. Asserted rather than assumed, because
+    /// it is the reason this function can be a two-state check.
+    #[test]
+    fn only_wal_persists_across_connections() {
+        let dir = corpus_in("TRUNCATE", "truncate");
+        assert_eq!(mode_of(&dir), "delete");
+        assert_eq!(pin_journal_mode(&dir), Journal::Pinned);
     }
 }

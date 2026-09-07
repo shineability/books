@@ -10,7 +10,6 @@ mod ingest;
 mod job;
 mod mcp;
 mod model;
-mod sync;
 mod ui;
 
 use anyhow::{Context, Result};
@@ -25,7 +24,6 @@ fn main() -> Result<()> {
     };
     match arg.as_str() {
         "--list" | "-l" => list(),
-        "sync" => sync_cmd(std::env::args().nth(2)),
         "add" => add_cmd(),
         "reindex" => reindex_cmd(),
         "rebuild" => rebuild_cmd(),
@@ -34,23 +32,17 @@ fn main() -> Result<()> {
         "stop" => daemon_cmd('x', "stop", Duration::from_secs(60)),
         "restart" => daemon_cmd('R', "restart", Duration::from_secs(600)),
         "--call" => {
-            // Diagnostic: talk to a corpus daemon directly. The MCP client is
+            // Diagnostic: talk to the daemon directly. The MCP client is
             // otherwise only exercised from a background thread, where a
             // protocol mistake is far harder to see.
             let mut args = std::env::args().skip(2);
-            let corpus = args.next().unwrap_or_default();
             let tool = args.next().unwrap_or_else(|| "get_index_stats".into());
             let params: serde_json::Value = args
                 .next()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
-            let kbs = discover::scan(&discover::books_root())?;
-            let c = kbs
-                .corpora
-                .iter()
-                .find(|c| c.name == corpus)
-                .ok_or_else(|| anyhow::anyhow!("no such corpus: {corpus}"))?;
-            let client = mcp::Client::connect(c.port)?;
+            let library = discover::scan(&discover::books_root())?;
+            let client = mcp::Client::connect(library.index.port)?;
             println!("{:#}", client.call(&tool, params)?);
             Ok(())
         }
@@ -93,35 +85,46 @@ fn print_help() {
 
 USAGE
   books                   open the interactive screen
-  books serve <corpus> [--yes]
-                          start its daemon and wait until it is serving. Offers
-                          to rebuild first when documents are on disk that the
-                          index has never seen; --yes accepts without asking.
-  books stop <corpus>     stop it
-  books restart <corpus>  stop and start it
-  books sync [corpus]     mirror ~/books/sources into a corpus (all if omitted)
-  books add <book.pdf> [--corpus <name>] [--yes]
-                          convert a PDF, enrol it and rebuild the corpus index.
-                          Prints the profile it measured and asks before writing.
-  books rebuild <corpus>  delete the index and build it again from documents/.
-                          The corpus is down while it runs and every book in it
-                          is re-embedded, but it is the only route that also
+  books serve [--yes]     start the daemon and wait until it is serving. Offers
+                          to rebuild first when books are on disk that the index
+                          has never seen; --yes accepts without asking.
+  books stop              stop it
+  books restart           stop and start it
+  books add <book.pdf> [--yes]
+                          convert a PDF into ~/books/sources and rebuild the
+                          index. Prints the profile it measured and asks before
+                          writing. Converting a book is the whole of adding it:
+                          the daemon indexes sources/ directly.
+  books rebuild           delete the index and build it again from sources/.
+                          Search is down while it runs and every book is
+                          re-embedded, but it is the only route that also
                           rewrites what was baked in at ingest time — the
                           category a chunk is filed under, and its source path.
-  books reindex <corpus> [--full]
-                          ask a running daemon to reindex in place. Faster in
-                          principle; known to fail on this stack, leaving the
-                          daemon answering nothing until restarted. Prefer
-                          rebuild.
+  books reindex <slug>    reindex ONE book. Marks its markdown and lets the
+                          daemon's watcher pick it up, so every other book is
+                          skipped on an mtime+size match. 40s for a 10-file book
+                          against 505s to re-embed a 4-book library.
+  books reindex [--full]  with no slug, reindex the WHOLE library in place. Buys
+                          no downtime, not less work: it re-embeds every book,
+                          same as rebuild. Broken until 2026-09-07 by a WAL
+                          journal-mode conflict with ChromaDB; a knowledge-rag
+                          upgrade reintroduces it, and the symptom is
+                          `0 indexed, N errors`. See README.
   books catalog [--json]  list every indexed book with its category, for
                           scripts and for the /books-link skill
-  books --list            print sources, corpora and index health
+  books --list            print books and index health
   books --render WxH [keys] [settle-secs]
                           draw one frame to stdout, for checking the layout
-  books --version
-  books --help
 
-Override the root with BOOKS_ROOT for testing."
+There is one index, at ~/books, and no name to give it. knowledge-rag is
+single-instance — one BASE_DIR holding one config.yaml, one documents tree and
+one data/ — so a second engine would be a second root entirely, pointed at by
+KNOWLEDGE_RAG_DIR, and not something this tool arranges.
+
+ENVIRONMENT
+  BOOKS_ROOT              override ~/books
+  BOOKS_BIND              locate the converter when books is installed away
+                          from its source tree"
     );
 }
 
@@ -135,28 +138,22 @@ fn catalog_cmd() -> Result<()> {
     let root = discover::books_root();
     let library = discover::scan(&root)?;
 
-    // A book is addressable only through a corpus: the category filter is applied
-    // by a corpus daemon, so a source belonging to none cannot be searched at all.
-    let corpus_of = |slug: &str| {
-        library
-            .corpora
-            .iter()
-            .find(|c| c.sources.iter().any(|s| s == slug))
-    };
+    // Every book under sources/ is indexed; what a book can still lack is a
+    // `category_mappings` entry, without which the daemon files its chunks under
+    // `general` and refuses its slug in a scoped search.
+    let addressable = |slug: &String| library.index.categories.contains(slug);
 
     if json {
         let books: Vec<_> = library
             .sources
             .iter()
             .map(|s| {
-                let c = corpus_of(&s.slug);
                 serde_json::json!({
                     "category": s.slug,
                     "title": s.title.clone().unwrap_or_else(|| s.slug.clone()),
                     "author": s.author,
-                    "corpus": c.map(|c| c.name.clone()),
-                    "port": c.map(|c| c.port),
-                    "searchable": c.is_some(),
+                    "port": library.index.port,
+                    "searchable": addressable(&s.slug),
                     "files": s.files,
                     "bytes": s.bytes,
                 })
@@ -174,75 +171,54 @@ fn catalog_cmd() -> Result<()> {
         return Ok(());
     }
     for s in &library.sources {
-        let c = corpus_of(&s.slug);
         println!(
             "  {:<34}  {}",
             s.slug,
             s.title.as_deref().unwrap_or("(no title in book.json)")
         );
-        match c {
-            Some(c) => println!("  {:<34}  corpus {} on :{}", "", c.name, c.port),
-            None => println!(
-                "  {:<34}  not in any corpus — not searchable",
+        if !addressable(&s.slug) {
+            println!(
+                "  {:<34}  no category mapping — a scoped search cannot reach it",
                 ""
-            ),
+            );
         }
     }
     Ok(())
 }
 
-/// Convert a PDF into a source, enrol it in a corpus and rebuild the index.
+/// Convert a PDF into a source and rebuild the index.
 ///
 /// The measured profile is printed and confirmed before anything is written. A
 /// derivation is a guess about a book's layout, and a wrong one produces a
-/// plausible-looking corpus with the wrong page numbers on every citation —
-/// which is far more expensive to discover later than to check now.
+/// plausible-looking index with the wrong page numbers on every citation — far
+/// more expensive to discover later than to check now.
 fn add_cmd() -> Result<()> {
-    let mut args = std::env::args().skip(2);
     let mut pdf: Option<String> = None;
-    let mut corpus: Option<String> = None;
     let mut assume_yes = false;
-    while let Some(a) = args.next() {
+    for a in std::env::args().skip(2) {
         match a.as_str() {
-            "--corpus" => corpus = args.next(),
             "--yes" | "-y" => assume_yes = true,
             other if other.starts_with('-') => anyhow::bail!("unknown option {other:?}"),
             other => pdf = Some(other.to_string()),
         }
     }
     let Some(pdf) = pdf else {
-        anyhow::bail!("usage: books add <book.pdf> [--corpus <name>] [--yes]");
+        anyhow::bail!("usage: books add <book.pdf> [--yes]");
     };
     let pdf = PathBuf::from(shellexpand(&pdf));
 
     let root = discover::books_root();
     let library = discover::scan(&root)?;
 
-    // 3GB resident per daemon, and an indexing job has been killed for memory
-    // pressure here before. Two at once is not worth risking.
-    if let Some(busy) = library.corpora.iter().find(|c| job::running(c.port)) {
-        anyhow::bail!("{} is already indexing — wait for it to finish", busy.name);
+    // 3GB resident while indexing, and a job has been killed for memory pressure
+    // here before. Starting a second one is not worth risking.
+    if job::running(library.index.port) {
+        anyhow::bail!("an index job is already running — wait for it to finish");
     }
-
-    let target = match &corpus {
-        Some(name) => library
-            .corpora
-            .iter()
-            .find(|c| &c.name == name)
-            .ok_or_else(|| anyhow::anyhow!("no such corpus: {name}"))?,
-        None => match library.corpora.as_slice() {
-            [only] => only,
-            [] => anyhow::bail!("no corpora exist under {}", root.display()),
-            many => anyhow::bail!(
-                "several corpora exist ({}) — name one with --corpus",
-                many.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
-            ),
-        },
-    };
 
     println!("measuring {} ...", pdf.display());
     let profile = ingest::inspect(&pdf)?;
-    print_profile(&profile, &target.name);
+    print_profile(&profile);
 
     let concerns = profile.concerns();
     for c in &concerns {
@@ -257,6 +233,15 @@ fn add_cmd() -> Result<()> {
         return Ok(());
     }
 
+    // Register the category BEFORE writing any markdown. The daemon watches
+    // sources/ and indexes what appears there on its own, deriving each chunk's
+    // category from the path — so a mapping that arrives after the files do
+    // leaves the book indexed but unreachable, its chunks stamped `general`.
+    // That has happened here, to 1,784 chunks.
+    if ingest::register_category(&root, &profile.slug)? {
+        println!("  registered category {}", profile.slug);
+    }
+
     let report = ingest::convert(&root, &profile)?;
     println!(
         "  converted: {} files, {} figures, {} listings -> {}",
@@ -265,72 +250,92 @@ fn add_cmd() -> Result<()> {
         report.listings,
         report.dir.display()
     );
-    if ingest::enrol(&target.dir, &profile.slug)? {
-        println!("  enrolled {} in {}", profile.slug, target.name);
-    }
-    // Without this the book is indexed but not addressable: the daemon rejects a
-    // category it has no mapping for and files those chunks under `general`.
-    if ingest::register_category(&target.dir, &profile.slug)? {
-        println!("  registered category {}", profile.slug);
+
+    // Index this book alone rather than re-embedding the library. `books add`
+    // rebuilt for years because a rebuild is the only thing that rewrites the
+    // category stamped onto a chunk at ingest — but `add_document` takes the
+    // category as an argument and stamps it correctly on the way in, so that
+    // reason does not apply. See `job::add_book`.
+    //
+    // A rebuild is still the fallback, and the only route when the daemon is
+    // down: `add_document` needs something to talk to, and a restart alone would
+    // index nothing, since the watcher only sees changes made while it runs.
+    if !library.index.daemon.is_running() {
+        println!("  daemon is down, so indexing the whole library instead");
+        return rebuild();
     }
 
-    // Re-read: sources.txt just changed, and sync works from the parsed corpus.
-    let library = discover::scan(&root)?;
-    let target = library
-        .corpora
-        .iter()
-        .find(|c| c.name == target.name)
-        .expect("corpus that was just written still exists");
-    let synced = sync::corpus(&root, target)?;
-    println!(
-        "  synced: {} copied, {} unchanged ({})",
-        synced.copied,
-        synced.unchanged,
-        human_bytes(synced.bytes)
-    );
-    // This used to print "now run: books restart", which indexes nothing — a
-    // restart reloads the daemon, and its watcher only ever looks at changes made
-    // while it is running. A book added this way was converted, mirrored, and
-    // invisible to every search.
-    //
-    // A new category also only reaches the daemon through its config, which is
-    // read at startup, so the restart is not optional once one has been written.
-    let name = target.name.clone();
-    rebuild(&name)
+    // The daemon indexes what appears under sources/ by itself. Nothing here
+    // sends it the book — see `job::await_watcher` for why the tools that look
+    // like they would are the wrong ones.
+    let files = report.files;
+    println!("  waiting for the daemon to index {files} files ...");
+    let seen = job::await_watcher(&root, &profile.slug, files, WATCH_WAIT);
+    if seen < files {
+        println!("  the daemon indexed {seen} of {files} — rebuilding to be sure");
+        return rebuild();
+    }
+    println!("  {seen} files indexed, every other book left alone");
+
+    // One restart, two reasons: the search side validates a category against a
+    // list read at startup, so a brand-new one is rejected with `Invalid
+    // category` until then, and BM25 is built at startup too.
+    println!("{}", ui::headless('R', Duration::from_secs(600))?);
+    Ok(())
 }
 
-/// Rebuild a corpus's index from `documents/`: stop, delete the derived store,
-/// start, and let the daemon build it before it serves anything.
+/// How long `books add` waits for the watcher before falling back to a rebuild.
+/// Generous: the watcher batches, and embedding a long chapter is not quick.
+const WATCH_WAIT: Duration = Duration::from_secs(600);
+
+/// Rebuild the index from `sources/`: stop, delete the derived store, start, and
+/// let the daemon build it before it serves anything.
 ///
-/// Deliberately *not* an in-place reindex. Asking a running daemon to redo its own
-/// storage underneath itself fails on this stack: a forced pass over 38 files
-/// indexed 1 and errored on the other 37, ending in
-/// `(code: 26) file is not a database` and a daemon that answered every search
-/// with nothing until it was restarted. The file on disk was never harmed —
-/// `PRAGMA quick_check` clean, all 1341 chunks present — only the live connection.
+/// Deliberately *not* an in-place reindex, though the reason weakened on
+/// 2026-09-07. `reindex_documents {"force": true}` — what `books reindex` sends
+/// — had failed every attempt: 38 files indexed 1 and errored 37 with
+/// `(code: 26) file is not a database`, and 23 files indexed 3 and errored 20
+/// with `(code: 522) disk I/O error`, each ending in `Failed to build BM25
+/// index` and a daemon that answered every search with nothing until restarted.
+///
+/// The cause was knowledge-rag setting `PRAGMA journal_mode=WAL` on a database
+/// ChromaDB owns and never configures for WAL — Chroma opens an unconfigured
+/// ten-connection pool plus a background compactor against it. Pinning it back
+/// to `DELETE` took the same 45-file reindex from 0 indexed / 45 errors to 45
+/// indexed / 0 errors. That fix lives in site-packages, so a knowledge-rag
+/// upgrade undoes it; rebuild stays the route that does not depend on it.
+///
+/// `{"full_rebuild": true}` is a different call and a better one: it stages into
+/// a new collection and validates before swapping, so a failure refuses the swap
+/// rather than corrupting the live one. It is 2 for 3 here — the one failure
+/// stopped at `count: 0` against `baseline: 707` and cost only a restart. Do not
+/// pool the two operations' results; an earlier version of this comment did, and
+/// reported the safe path as broken.
+///
+/// The stored data survives every one of these — `PRAGMA quick_check` clean, all
+/// chunks present. Only the process's connection dies.
+///
+/// Note what that means for the health indicators: `--list` read
+/// `chunks 707 / bm25 707 / ok` while every query returned `no_results`, twice.
+/// Neither the sqlite count nor the BM25 log line can see a poisoned live
+/// connection, so only an actual query detects this state.
 ///
 /// Two things make this the right default despite the cost. It is the only route
 /// that has worked every time it has been tried here. And it is the only one that
 /// rewrites what was baked into a chunk when it was first indexed: the `category`
-/// it is filed under, and its source path. A book enrolled without a category
+/// it is filed under, and its source path. A book added without a category
 /// mapping is stamped `general` on every chunk, and no reindex ever revisits that.
 ///
-/// The price is real: every book in the corpus is re-embedded, not just the new
-/// one, and the corpus is down for the duration — roughly 15 minutes for two books.
-fn rebuild(corpus: &str) -> Result<()> {
+/// The price is real: every book is re-embedded, not just the new one, and search
+/// is down for the duration — roughly 15 minutes for two books.
+fn rebuild() -> Result<()> {
     let library = discover::scan(&discover::books_root())?;
-    let c = library
-        .corpora
-        .iter()
-        .find(|c| c.name == corpus)
-        .ok_or_else(|| anyhow::anyhow!("no such corpus: {corpus}"))?;
-
-    if c.daemon.is_running() {
-        println!("\n{}", ui::headless('x', corpus, Duration::from_secs(60))?);
+    if library.index.daemon.is_running() {
+        println!("\n{}", ui::headless('x', Duration::from_secs(60))?);
     }
-    clear_index(&c.dir)?;
-    println!("  index cleared — rebuilding from documents/, this takes minutes");
-    println!("{}", ui::headless('s', corpus, FIRST_BUILD_WAIT)?);
+    clear_index(&library.root)?;
+    println!("  index cleared — rebuilding from sources/, this takes minutes");
+    println!("{}", ui::headless('s', FIRST_BUILD_WAIT)?);
     Ok(())
 }
 
@@ -341,11 +346,11 @@ fn rebuild(corpus: &str) -> Result<()> {
 /// genuinely stuck build forever.
 const FIRST_BUILD_WAIT: Duration = Duration::from_secs(1800);
 
-/// Delete a corpus's derived index, leaving `documents/` — the source of truth —
+/// Delete the derived index, leaving `sources/` — the books themselves —
 /// untouched.
-fn clear_index(corpus_dir: &Path) -> Result<()> {
+fn clear_index(root: &Path) -> Result<()> {
     for derived in ["data/chroma_db", "data/index_metadata.json"] {
-        let path = corpus_dir.join(derived);
+        let path = root.join(derived);
         let outcome = if path.is_dir() {
             std::fs::remove_dir_all(&path)
         } else if path.is_file() {
@@ -359,49 +364,82 @@ fn clear_index(corpus_dir: &Path) -> Result<()> {
 }
 
 fn rebuild_cmd() -> Result<()> {
-    let Some(corpus) = std::env::args().nth(2) else {
-        anyhow::bail!("usage: books rebuild <corpus>");
-    };
-    rebuild(&corpus)
+    rebuild()
 }
 
-/// Reindex a corpus from the command line, printing progress until it finishes.
+/// Reindex from the command line, printing progress until it finishes.
 ///
 /// The screen has had this on `i` and `F` since the beginning; there was no way
-/// to ask for it without a terminal to sit in, which left `books add` with no
-/// honest instruction to give.
+/// to ask for it without a terminal to sit in.
 fn reindex_cmd() -> Result<()> {
-    let mut corpus: Option<String> = None;
     let mut kind = job::Kind::Smart;
+    let mut slug: Option<String> = None;
     for a in std::env::args().skip(2) {
         match a.as_str() {
             "--full" => kind = job::Kind::Full,
             other if other.starts_with('-') => anyhow::bail!("unknown option {other:?}"),
-            other => corpus = Some(other.to_string()),
+            other => slug = Some(other.to_string()),
         }
     }
-    let Some(corpus) = corpus else {
-        anyhow::bail!("usage: books reindex <corpus> [--full]");
-    };
-
     let library = discover::scan(&discover::books_root())?;
-    let c = library
-        .corpora
-        .iter()
-        .find(|c| c.name == corpus)
-        .ok_or_else(|| anyhow::anyhow!("no such corpus: {corpus}"))?;
-    if !daemon::listening(c.port) {
-        anyhow::bail!("{corpus} is not running — books serve {corpus} first");
+    if !daemon::listening(library.index.port) {
+        anyhow::bail!("the daemon is not running — books serve first");
     }
-    reindex_printing(&c.name, c.port, kind)
+    match slug {
+        Some(slug) => reindex_book(&library, &slug),
+        None => reindex_printing(library.index.port, kind),
+    }
+}
+
+/// How long to wait for the watcher to finish one book. Its debounce alone is 10s,
+/// and a long book is a few hundred chunks to embed on CPU.
+const BOOK_WATCH_WAIT: Duration = Duration::from_secs(900);
+
+/// Reindex exactly one book, leaving every other book's chunks untouched.
+///
+/// Deliberately *not* an MCP call. `reindex_documents` has no per-document form —
+/// `{"force": true}` re-embeds the whole library, which is the confusion this verb
+/// exists to end. What does work is the daemon's own watcher: it skips any file
+/// whose mtime and size still match, so marking one book's markdown reindexes that
+/// book and nothing else. Measured on grumpy-phpunit: 40s and 10 files, against
+/// 505s and 45 files for a forced reindex of the same library.
+fn reindex_book(library: &model::Library, slug: &str) -> Result<()> {
+    let book = library
+        .sources
+        .iter()
+        .find(|s| s.slug == slug)
+        .ok_or_else(|| {
+            let known: Vec<&str> = library.sources.iter().map(|s| s.slug.as_str()).collect();
+            anyhow::anyhow!("no book {slug:?} — have {}", known.join(", "))
+        })?;
+
+    let root = &library.root;
+    // Before the touch, so a pass the watcher was already running cannot be
+    // mistaken for ours.
+    let offset = daemon::log_len(root);
+    let marked = job::touch_book(root, &book.slug)?;
+    println!("  marked {marked} files in {slug}, waiting for the watcher ...");
+
+    match job::await_watcher_pass(root, offset, BOOK_WATCH_WAIT) {
+        Some(line) => {
+            println!("  {line}");
+            println!("  every other book left alone");
+            Ok(())
+        }
+        None => anyhow::bail!(
+            "the watcher did not report a pass within {}s — check {}/daemon.log",
+            BOOK_WATCH_WAIT.as_secs(),
+            root.display()
+        ),
+    }
 }
 
 /// Run a reindex to completion, printing each distinct progress line.
 ///
 /// Distinct, because the daemon is polled every 1.5s and repeating an unchanged
 /// line for minutes tells the reader nothing while burying what did change.
-fn reindex_printing(corpus: &str, port: u16, kind: job::Kind) -> Result<()> {
-    println!("  {corpus}: {} — this takes minutes", kind.label());
+fn reindex_printing(port: u16, kind: job::Kind) -> Result<()> {
+    println!("  {} — this takes minutes", kind.label());
     let last = std::cell::RefCell::new(String::new());
     let summary = job::reindex_blocking(port, kind, &|p| {
         let line = match (p.percent, p.files) {
@@ -420,13 +458,12 @@ fn reindex_printing(corpus: &str, port: u16, kind: job::Kind) -> Result<()> {
     Ok(())
 }
 
-/// Clear the index before starting when documents have appeared that it has never
+/// Clear the index before starting when books have appeared that it has never
 /// seen, so the daemon indexes them on the way up.
 ///
-/// A corpus daemon arms its file watcher for future changes and never looks at
-/// what is already on disk, so `books stop` → `books add` → `books serve` — the
-/// sequence that keeps the watcher from racing a sync — would otherwise leave the
-/// new book converted, mirrored and invisible.
+/// The daemon arms its file watcher for future changes and never looks at what is
+/// already on disk (`server.py:4642`), so converting a book while it is stopped
+/// would otherwise leave that book present and invisible.
 ///
 /// Clearing rather than reindexing afterwards, for the reasons in [`rebuild`], and
 /// clearing *before* the daemon starts so the whole thing is one first build
@@ -434,15 +471,12 @@ fn reindex_printing(corpus: &str, port: u16, kind: job::Kind) -> Result<()> {
 ///
 /// Runs only when the daemon is down, which is the only moment its store can be
 /// deleted safely — and the only moment this situation can arise.
-fn catch_up(corpus: &str, assume_yes: bool) -> Result<()> {
+fn catch_up(assume_yes: bool) -> Result<()> {
     let library = discover::scan(&discover::books_root())?;
-    let Some(c) = library.corpora.iter().find(|c| c.name == corpus) else {
-        return Ok(());
-    };
-    if c.daemon.is_running() {
+    if library.index.daemon.is_running() {
         return Ok(());
     }
-    let missing = discover::unindexed_documents(&c.dir);
+    let missing = discover::unindexed_documents(&library.root);
     if missing.is_empty() {
         return Ok(());
     }
@@ -454,29 +488,27 @@ fn catch_up(corpus: &str, assume_yes: bool) -> Result<()> {
         println!("  … and {} more", missing.len() - 5);
     }
     // Asked, not assumed: indexing them means clearing the store and rebuilding
-    // every book in the corpus, which takes the corpus down for minutes. That is
-    // too large a consequence for a command whose name is `serve`. A run with no
-    // terminal — a script, a scheduled start — declines and serves what exists.
-    if !assume_yes
-        && !confirm("index them? the corpus is rebuilt from scratch and down while it runs")?
+    // every book, which takes search down for minutes. That is too large a
+    // consequence for a command whose name is `serve`. A run with no terminal —
+    // a script, a scheduled start — declines and serves what exists.
+    if !assume_yes && !confirm("index them? the index is rebuilt from scratch and down while it runs")?
     {
-        println!("serving the existing index; run `books rebuild {corpus}` when convenient");
+        println!("serving the existing index; run `books rebuild` when convenient");
         return Ok(());
     }
-    clear_index(&c.dir)?;
+    clear_index(&library.root)?;
     println!("index cleared — the daemon will rebuild it on the way up");
     Ok(())
 }
 
-fn print_profile(p: &ingest::Profile, corpus: &str) {
+fn print_profile(p: &ingest::Profile) {
     println!(
-        "\n  {}\n    slug          {}\n    into corpus   {}\n    \
-         printed p.1   at PDF page {} ({:.0}% of page numbers agree)\n    \
+        "\n  {}\n    slug          {}\n    \
+         printed p.1   at PDF page {} ({:.0}% of pages agree)\n    \
          body          PDF {}-{} ({} pages)\n    \
          structure     {} chapters, {} appendices",
         p.title,
         p.slug,
-        corpus,
         p.page_offset + 1,
         p.confidence * 100.0,
         p.body_start,
@@ -511,137 +543,97 @@ fn shellexpand(p: &str) -> String {
 
 /// Drive one daemon action from the command line, for a shell or a scheduled job.
 fn daemon_cmd(key: char, verb: &str, timeout: Duration) -> Result<()> {
-    let mut corpus: Option<String> = None;
     let mut assume_yes = false;
     for a in std::env::args().skip(2) {
         match a.as_str() {
             "--yes" | "-y" => assume_yes = true,
-            other if other.starts_with('-') => anyhow::bail!("unknown option {other:?}"),
-            other => corpus = Some(other.to_string()),
+            other => anyhow::bail!("books {verb}: unknown option {other:?}"),
         }
     }
-    let Some(corpus) = corpus else {
-        anyhow::bail!("usage: books {verb} <corpus>");
-    };
     if verb == "serve" {
-        catch_up(&corpus, assume_yes)?;
+        catch_up(assume_yes)?;
     }
-    println!("{}", ui::headless(key, &corpus, timeout)?);
-    Ok(())
-}
-
-/// Mirror sources into one corpus, or every corpus when no name is given.
-///
-/// Also available in the TUI; kept as a subcommand because a scheduled job has
-/// no terminal to sit in.
-fn sync_cmd(name: Option<String>) -> Result<()> {
-    let root = discover::books_root();
-    let library = discover::scan(&root)?;
-    let targets: Vec<_> = match &name {
-        Some(n) => library.corpora.iter().filter(|c| &c.name == n).collect(),
-        None => library.corpora.iter().collect(),
-    };
-    if targets.is_empty() {
-        anyhow::bail!("no such corpus: {}", name.unwrap_or_default());
-    }
-    for c in targets {
-        let r = sync::corpus(&root, c)?;
-        println!(
-            "  {:<10} {} copied, {} unchanged, {} removed  ({})",
-            c.name,
-            r.copied,
-            r.unchanged,
-            r.deleted,
-            human_bytes(r.bytes)
-        );
-        if r.changed() && c.daemon.is_running() {
-            println!("             the daemon's watcher will pick this up");
-        }
-    }
+    println!("{}", ui::headless(key, timeout)?);
     Ok(())
 }
 
 fn list() -> Result<()> {
     let root = discover::books_root();
     let library = discover::scan(&root)?;
+    let ix = &library.index;
 
     println!("{}\n", root.display());
 
-    println!("SOURCES");
+    println!("BOOKS");
     if library.sources.is_empty() {
         println!("  (none)");
     }
     for s in &library.sources {
-        let used: Vec<&str> = library
-            .corpora
-            .iter()
-            .filter(|c| c.sources.contains(&s.slug))
-            .map(|c| c.name.as_str())
-            .collect();
-        let used = if used.is_empty() {
-            "-- unused".to_string()
+        // Two different faults, and the wording has to tell them apart: a book with
+        // no markdown never converted, while a book with no category converted fine
+        // and is simply unreachable by name.
+        let note = if s.files == 0 {
+            "   no markdown — the conversion did not finish".to_string()
+        } else if ix.categories.contains(&s.slug) {
+            String::new()
         } else {
-            used.join(", ")
+            "   no category — a scoped search cannot reach it".to_string()
         };
         println!(
-            "  {:<18} {:>4} files  {:>6}   {}",
+            "  {:<26} {:>4} files  {:>6}{}",
             s.slug,
             s.files,
             human_bytes(s.bytes),
-            used
+            note
         );
     }
 
-    println!("\nCORPORA");
-    if library.corpora.is_empty() {
-        println!("  (none)");
-    }
-    for c in &library.corpora {
-        let daemon = match c.daemon {
-            DaemonState::Running { pid } => format!("up (pid {pid})"),
-            DaemonState::Stale { pid } => format!("STALE pidfile ({pid})"),
-            DaemonState::Stopped => "down".to_string(),
-        };
-        let chunks = c
-            .chunks
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "not indexed".into());
-        let bm25 = c.bm25.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+    let daemon = match ix.daemon {
+        DaemonState::Running { pid } => format!("up (pid {pid})"),
+        DaemonState::Stale { pid } => format!("STALE pidfile ({pid})"),
+        DaemonState::Stopped => "down".to_string(),
+    };
+    let chunks = ix
+        .chunks
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "not indexed".into());
+    let bm25 = ix.bm25.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
 
-        println!(
-            "  {:<10} :{}  {:<18}  chunks {:>6}  bm25 {:>6}  {}",
-            c.name,
-            c.port,
-            daemon,
-            chunks,
-            bm25,
-            health_label(c.bm25_health())
-        );
-        println!("             sources: {}", c.sources.join(", "));
-    }
+    println!("\nINDEX");
+    println!(
+        "  :{}  {:<18}  chunks {:>6}  bm25 {:>6}  {}  ({})",
+        ix.port,
+        daemon,
+        chunks,
+        bm25,
+        health_label(ix.bm25_health()),
+        human_bytes(ix.index_bytes)
+    );
 
     // Problems worth surfacing without being asked.
-    let orphans = library.orphan_sources();
-    let dangling = library.dangling_refs();
-    let unhealthy: Vec<_> = library
-        .corpora
-        .iter()
-        .filter(|c| !matches!(c.bm25_health(), Bm25Health::Ok | Bm25Health::Unknown))
-        .collect();
-
-    if !orphans.is_empty() || !dangling.is_empty() || !unhealthy.is_empty() {
+    let unmapped = library.unmapped_sources();
+    let unhealthy = !matches!(ix.bm25_health(), Bm25Health::Ok | Bm25Health::Unknown);
+    if !unmapped.is_empty() || unhealthy {
         println!("\nATTENTION");
-        for s in orphans {
-            println!("  source {:<16} in no corpus", s.slug);
-        }
-        for (c, slug) in dangling {
-            println!("  corpus {:<16} lists missing source {slug}", c.name);
-        }
-        for c in unhealthy {
+        for s in unmapped {
+            // Deliberately not "indexed as `general`": whether it is in the index
+            // at all depends on when it was converted relative to the last build.
+            // What is always true is that no scoped search can name it.
             println!(
-                "  corpus {:<16} bm25 {} — restart the daemon to rebuild it once",
-                c.name,
-                health_label(c.bm25_health())
+                "  {:<26} no category — scoped search cannot reach it; add it and books rebuild",
+                s.slug
+            );
+        }
+        for s in library.sources.iter().filter(|s| s.files == 0) {
+            println!(
+                "  {:<26} no markdown — a conversion left this behind; remove it or re-run books add",
+                s.slug
+            );
+        }
+        if unhealthy {
+            println!(
+                "  bm25 {} — restart the daemon to rebuild it once",
+                health_label(ix.bm25_health())
             );
         }
     }

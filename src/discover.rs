@@ -4,18 +4,23 @@
 //! out of `chroma.sqlite3` and BM25 sizes out of the daemon log, so the tool is
 //! useful for inspection without starting anything.
 
-use crate::model::{Bm25Health, Corpus, DaemonState, Library, Source};
+use crate::model::{Bm25Health, DaemonState, Index, Library, Source};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The subset of a corpus `config.yaml` this tool reads. Unknown keys are ignored,
+/// The subset of `~/books/config.yaml` this tool reads. Unknown keys are ignored,
 /// so knowledge-rag can grow its config without breaking discovery.
 #[derive(Debug, Deserialize)]
-struct CorpusConfig {
+struct RootConfig {
     #[serde(default)]
     server: ServerSection,
+    /// Slug → category. Both sides are written identically by `books add`; the
+    /// value is what a chunk is actually tagged with, so that is what counts as
+    /// an addressable category.
+    #[serde(default)]
+    category_mappings: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -39,12 +44,10 @@ fn home() -> PathBuf {
 }
 
 pub fn scan(root: &Path) -> Result<Library> {
-    let sources = scan_sources(&root.join("sources"))?;
-    let corpora = scan_corpora(&root.join("corpora"))?;
     Ok(Library {
+        sources: scan_sources(&root.join("sources"))?,
+        index: read_index(root)?,
         root: root.to_path_buf(),
-        sources,
-        corpora,
     })
 }
 
@@ -59,7 +62,7 @@ fn scan_sources(dir: &Path) -> Result<Vec<Source>> {
             continue;
         }
         let path = entry.path();
-        let (files, bytes) = tree_size(&path);
+        let (files, bytes) = markdown_size(&path);
         let (title, author) = read_profile(&path);
         out.push(Source {
             slug: entry.file_name().to_string_lossy().into_owned(),
@@ -95,9 +98,22 @@ fn read_profile(dir: &Path) -> (Option<String>, Option<String>) {
     (field("title"), field("author"))
 }
 
-/// Recursive file count and byte total. Symlinks are not followed — a source is a
-/// real directory by design, and following links would double-count a synced copy.
+/// Recursive file count and byte total. Symlinks are not followed: a source is a
+/// real directory of markdown, and nothing under `~/books` links sideways.
 fn tree_size(dir: &Path) -> (usize, u64) {
+    tree_size_where(dir, &|_| true)
+}
+
+/// What the daemon will actually index: `supported_formats` is `.md`, so a book's
+/// `book.json` and the poppler XML beside it are not documents. Counting them
+/// makes a source that failed to convert look like it holds two files.
+fn markdown_size(dir: &Path) -> (usize, u64) {
+    tree_size_where(dir, &|p| {
+        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    })
+}
+
+fn tree_size_where(dir: &Path, keep: &dyn Fn(&Path) -> bool) -> (usize, u64) {
     let mut files = 0;
     let mut bytes = 0;
     let Ok(entries) = fs::read_dir(dir) else {
@@ -106,10 +122,10 @@ fn tree_size(dir: &Path) -> (usize, u64) {
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            let (f, b) = tree_size(&entry.path());
+            let (f, b) = tree_size_where(&entry.path(), keep);
             files += f;
             bytes += b;
-        } else if ft.is_file() {
+        } else if ft.is_file() && keep(&entry.path()) {
             files += 1;
             bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
         }
@@ -117,61 +133,34 @@ fn tree_size(dir: &Path) -> (usize, u64) {
     (files, bytes)
 }
 
-fn scan_corpora(dir: &Path) -> Result<Vec<Corpus>> {
-    let mut out = Vec::new();
-    if !dir.is_dir() {
-        return Ok(out);
-    }
-    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let cdir = entry.path();
-        if !cdir.join("config.yaml").is_file() {
-            continue; // not a corpus, just a directory
-        }
-        out.push(read_corpus(&cdir)?);
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
-}
+/// The one search engine, read from `~/books` itself.
+///
+/// Every path is fixed by knowledge-rag's own defaults relative to `BASE_DIR`
+/// (`config.py:551`), which is what `KNOWLEDGE_RAG_DIR` is set to. A root with no
+/// `config.yaml` is still described — port, categories and chunks simply come
+/// back empty — because "not set up yet" is a state the screen should show, not
+/// an error that stops it drawing.
+fn read_index(root: &Path) -> Result<Index> {
+    let bm25 = last_bm25(&root.join("daemon.log"));
+    let cfg = match fs::read_to_string(root.join("config.yaml")) {
+        Ok(raw) => serde_saphyr::from_str::<RootConfig>(&raw)
+            .with_context(|| format!("parsing {}/config.yaml", root.display()))?,
+        Err(_) => RootConfig {
+            server: ServerSection::default(),
+            category_mappings: Default::default(),
+        },
+    };
 
-fn read_corpus(dir: &Path) -> Result<Corpus> {
-    let bm25 = last_bm25(&dir.join("daemon.log"));
-    let name = dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    let raw = fs::read_to_string(dir.join("config.yaml"))
-        .with_context(|| format!("reading {}/config.yaml", dir.display()))?;
-    let cfg: CorpusConfig = serde_saphyr::from_str(&raw)
-        .with_context(|| format!("parsing {}/config.yaml", dir.display()))?;
-
-    Ok(Corpus {
+    Ok(Index {
         port: cfg.server.port.unwrap_or(DEFAULT_PORT),
-        sources: read_sources_txt(&dir.join("sources.txt")),
-        chunks: chunk_count(&dir.join("data/chroma_db/chroma.sqlite3")),
-        index_bytes: tree_size(&dir.join("data")).1,
+        categories: cfg.category_mappings.into_values().collect(),
+        chunks: chunk_count(&root.join("data/chroma_db/chroma.sqlite3")),
+        index_bytes: tree_size(&root.join("data")).1,
         bm25: bm25.map(|(n, _)| n),
         bm25_current: bm25.is_some_and(|(_, current)| current),
-        daemon: daemon_state(dir),
-        name,
-        dir: dir.to_path_buf(),
+        daemon: daemon_state(root),
+        root: root.to_path_buf(),
     })
-}
-
-/// Source slugs, one per line. Blank lines and `#` comments are skipped.
-fn read_sources_txt(path: &Path) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_owned)
-        .collect()
 }
 
 /// Chunks in the live Chroma collection, read directly so no daemon is needed.
@@ -199,30 +188,29 @@ fn chunk_count(db: &Path) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-/// Markdown files sitting in a corpus's `documents/` that its index has never
-/// seen, as paths relative to `documents/`.
+/// Markdown files under `~/books/sources/` that the index has never seen, as
+/// paths relative to `sources/`.
 ///
-/// This exists because a corpus daemon only ever *watches* for changes. Files
-/// copied in while it was stopped are invisible to it: it starts, arms the
-/// watcher for the future, and never looks at what is already there. So
-/// `stop → add → serve` — the sequence that avoids the watcher racing a sync —
-/// leaves a new book on disk, mirrored, and completely unindexed.
+/// This exists because the daemon only ever *watches* for changes. A book
+/// converted while it was stopped is invisible to it: it starts, arms the watcher
+/// for the future, and never looks at what is already there (`server.py:4642`).
+/// So converting a book and then starting the daemon leaves it on disk and
+/// completely unindexed.
 ///
 /// Compared relative rather than absolute on purpose. The index stores the
-/// absolute path baked in at ingest time, so renaming a corpus directory would
-/// otherwise make every file on disk look new — which is precisely what turned a
-/// rename of `corpora/nes` into `corpora/library` into an attempted re-index of
-/// all 39 files.
+/// absolute path baked in at ingest time, so moving the root would otherwise make
+/// every file on disk look new — which is precisely what a rename of the corpus
+/// directory once did, turning a catch-up into a re-embed of all 39 files.
 ///
-/// An absent database returns nothing rather than everything: a corpus that has
+/// An absent database returns nothing rather than everything: a root that has
 /// never been indexed is the first-build case, which `serve` already handles.
-pub fn unindexed_documents(corpus_dir: &Path) -> Vec<String> {
-    let documents = corpus_dir.join("documents");
-    let db = corpus_dir.join("data/chroma_db/chroma.sqlite3");
+pub fn unindexed_documents(root: &Path) -> Vec<String> {
+    let sources = root.join("sources");
+    let db = root.join("data/chroma_db/chroma.sqlite3");
     let Some(indexed) = indexed_relpaths(&db) else {
         return Vec::new();
     };
-    let mut missing: Vec<String> = markdown_under(&documents, &documents)
+    let mut missing: Vec<String> = markdown_under(&sources, &sources)
         .into_iter()
         .filter(|p| !indexed.contains(p))
         .collect();
@@ -249,7 +237,7 @@ fn markdown_under(dir: &Path, base: &Path) -> Vec<String> {
     out
 }
 
-/// Source paths the live index knows, reduced to their part below `documents/`.
+/// Source paths the live index knows, reduced to their part below `sources/`.
 ///
 /// `None` when there is no readable database, which is not an error: see
 /// [`unindexed_documents`].
@@ -267,7 +255,7 @@ fn indexed_relpaths(db: &Path) -> Option<std::collections::HashSet<String>> {
         .query_map([], |r| r.get::<_, String>(0))
         .ok()?
         .filter_map(std::result::Result::ok)
-        .filter_map(|abs| abs.split_once("/documents/").map(|(_, rel)| rel.to_string()))
+        .filter_map(|abs| abs.split_once("/sources/").map(|(_, rel)| rel.to_string()))
         .collect();
     Some(rows)
 }
@@ -296,6 +284,20 @@ const LIVE_CHUNKS: &str = r"
       JOIN collections c ON c.id = s.collection
      WHERE c.name NOT LIKE '%\_\_staging\_%' ESCAPE '\'
 ";
+
+/// How many of one book's files the live index has seen.
+///
+/// `books add` polls this: the daemon's own watcher is what indexes a newly
+/// converted book — `[WATCHER] Auto-reindexed: 4 new` — so the command's job is
+/// to write the files in the right order and then wait for the daemon to notice,
+/// not to index anything itself.
+pub fn indexed_file_count(root: &Path, slug: &str) -> usize {
+    let db = root.join("data/chroma_db/chroma.sqlite3");
+    let prefix = format!("{slug}/");
+    indexed_relpaths(&db)
+        .map(|seen| seen.iter().filter(|rel| rel.starts_with(&prefix)).count())
+        .unwrap_or(0)
+}
 
 /// Size of the BM25 corpus, from the last `BM25 index built with N documents`
 /// line in the daemon log. This is the only place the server reports it.
@@ -377,6 +379,30 @@ mod tests {
     /// A log accumulates across restarts. The nes corpus really did log 1356 first
     /// (the double-populate bug) and 678 after a restart fixed it; only the latter
     /// describes the running process.
+    /// A conversion that dies partway leaves `book.json` and poppler's XML but no
+    /// markdown. Counting every file made that half-book report "2 files, 336K" and
+    /// read as a healthy source; only `.md` is a document the daemon will index.
+    #[test]
+    fn a_source_is_measured_by_its_markdown_alone() {
+        let dir = std::env::temp_dir().join(format!("kbmd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let book = dir.join("half-converted");
+        fs::create_dir_all(&book).unwrap();
+        fs::write(book.join("book.json"), "{\"slug\":\"half-converted\"}").unwrap();
+        fs::write(book.join("_book.xml"), "<pdf2xml/>").unwrap();
+
+        let sources = scan_sources(&dir).unwrap();
+        assert_eq!(sources.len(), 1, "the directory is still a source");
+        assert_eq!(sources[0].files, 0, "neither file is a document");
+        assert_eq!(sources[0].bytes, 0);
+
+        fs::write(book.join("01-intro.md"), "# Intro\n").unwrap();
+        let sources = scan_sources(&dir).unwrap();
+        assert_eq!(sources[0].files, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn takes_the_last_bm25_line_not_the_first() {
         let log = "\
@@ -429,14 +455,14 @@ mod tests {
         assert_eq!(chunk_count(Path::new("/nonexistent/chroma.sqlite3")), None);
     }
 
-    /// Build a corpus directory holding `on_disk` markdown files, whose index
+    /// Build a root holding `on_disk` markdown files under `sources/`, whose index
     /// records `indexed` under the absolute prefix `recorded_under`.
-    fn indexed_corpus(tag: &str, on_disk: &[&str], indexed: &[&str], recorded_under: &str) -> PathBuf {
+    fn indexed_root(tag: &str, on_disk: &[&str], indexed: &[&str], recorded_under: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("books-unindexed-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let documents = dir.join("documents");
+        let sources = dir.join("sources");
         for rel in on_disk {
-            let p = documents.join(rel);
+            let p = sources.join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, "# x\n").unwrap();
         }
@@ -458,7 +484,7 @@ mod tests {
                 .unwrap();
             conn.execute(
                 "INSERT INTO embedding_metadata VALUES (?1, 'source', ?2)",
-                rusqlite::params![id, format!("{recorded_under}/documents/{rel}")],
+                rusqlite::params![id, format!("{recorded_under}/sources/{rel}")],
             )
             .unwrap();
         }
@@ -466,15 +492,15 @@ mod tests {
         dir
     }
 
-    /// The failure this function exists for: a book converted and mirrored while
-    /// the daemon was stopped, which the watcher will never notice on its own.
+    /// The failure this function exists for: a book converted while the daemon
+    /// was stopped, which the watcher will never notice on its own.
     #[test]
     fn a_document_the_index_has_never_seen_is_reported() {
-        let dir = indexed_corpus(
+        let dir = indexed_root(
             "new",
             &["nes-book/01.md", "ods/01.md", "ods/02.md"],
             &["nes-book/01.md"],
-            "/Users/x/books/corpora/library",
+            "/Users/x/books",
         );
         assert_eq!(
             unindexed_documents(&dir),
@@ -484,29 +510,29 @@ mod tests {
     }
 
     /// The index stores the absolute path baked in at ingest time. Comparing those
-    /// directly would make every file look new the moment a corpus is renamed —
-    /// and then "catch up on what is missing" means re-embedding the whole corpus.
+    /// directly would make every file look new the moment the root moves — and
+    /// then "catch up on what is missing" means re-embedding everything.
     #[test]
-    fn a_renamed_corpus_does_not_make_every_file_look_new() {
-        let dir = indexed_corpus(
-            "renamed",
+    fn a_moved_root_does_not_make_every_file_look_new() {
+        let dir = indexed_root(
+            "moved",
             &["nes-book/01.md"],
             &["nes-book/01.md"],
-            "/Users/x/books/corpora/nes",
+            "/Volumes/external/books",
         );
         assert!(unindexed_documents(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A corpus with no index at all is the first-build case, which `serve`
-    /// already handles. Reporting all of its files here would start a second
-    /// indexing pass on top of the one already running.
+    /// A root with no index at all is the first-build case, which `serve` already
+    /// handles. Reporting all of its files here would start a second indexing pass
+    /// on top of the one already running.
     #[test]
-    fn a_corpus_that_was_never_indexed_reports_nothing() {
+    fn a_root_that_was_never_indexed_reports_nothing() {
         let dir = std::env::temp_dir().join(format!("books-noindex-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("documents/ods")).unwrap();
-        fs::write(dir.join("documents/ods/01.md"), "# x\n").unwrap();
+        fs::create_dir_all(dir.join("sources/ods")).unwrap();
+        fs::write(dir.join("sources/ods/01.md"), "# x\n").unwrap();
         assert!(unindexed_documents(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -530,12 +556,11 @@ mod tests {
         assert_eq!(parse_last_bm25(log), Some((678, false)));
     }
 
-    fn corpus_with(chunks: Option<usize>, bm25: Option<usize>) -> Corpus {
-        Corpus {
-            name: "t".into(),
-            dir: PathBuf::from("/tmp/t"),
+    fn index_with(chunks: Option<usize>, bm25: Option<usize>) -> Index {
+        Index {
+            root: PathBuf::from("/tmp/t"),
             port: 8801,
-            sources: vec![],
+            categories: vec![],
             chunks,
             index_bytes: 0,
             bm25,
@@ -546,7 +571,7 @@ mod tests {
 
     #[test]
     fn one_bm25_entry_per_chunk_is_healthy() {
-        assert_eq!(corpus_with(Some(678), Some(678)).bm25_health(), Bm25Health::Ok);
+        assert_eq!(index_with(Some(678), Some(678)).bm25_health(), Bm25Health::Ok);
     }
 
     /// The bug that cost an hour: BM25 populated twice, every keyword rank doubled,
@@ -554,29 +579,29 @@ mod tests {
     #[test]
     fn exact_multiple_is_the_double_populate_bug() {
         assert_eq!(
-            corpus_with(Some(678), Some(1356)).bm25_health(),
+            index_with(Some(678), Some(1356)).bm25_health(),
             Bm25Health::Duplicated(2)
         );
     }
 
     #[test]
     fn non_multiple_is_mismatched_not_duplicated() {
-        assert_eq!(corpus_with(Some(678), Some(700)).bm25_health(), Bm25Health::Mismatched);
+        assert_eq!(index_with(Some(678), Some(700)).bm25_health(), Bm25Health::Mismatched);
     }
 
     #[test]
     fn never_indexed_is_unknown_not_a_failure() {
-        assert_eq!(corpus_with(None, None).bm25_health(), Bm25Health::Unknown);
-        assert_eq!(corpus_with(Some(678), None).bm25_health(), Bm25Health::Unknown);
+        assert_eq!(index_with(None, None).bm25_health(), Bm25Health::Unknown);
+        assert_eq!(index_with(Some(678), None).bm25_health(), Bm25Health::Unknown);
     }
 
     /// A stale figure is not evidence either way, however healthy it looks.
     #[test]
     fn a_previous_runs_figure_yields_no_verdict() {
-        let mut c = corpus_with(Some(678), Some(678));
+        let mut c = index_with(Some(678), Some(678));
         c.bm25_current = false;
         assert_eq!(c.bm25_health(), Bm25Health::Unknown);
-        let mut c = corpus_with(Some(678), Some(1356));
+        let mut c = index_with(Some(678), Some(1356));
         c.bm25_current = false;
         assert_eq!(c.bm25_health(), Bm25Health::Unknown);
     }
@@ -584,7 +609,7 @@ mod tests {
     /// Guard against a divide-by-zero dressed up as a health verdict.
     #[test]
     fn zero_chunks_with_bm25_entries_is_mismatched() {
-        assert_eq!(corpus_with(Some(0), Some(5)).bm25_health(), Bm25Health::Mismatched);
+        assert_eq!(index_with(Some(0), Some(5)).bm25_health(), Bm25Health::Mismatched);
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

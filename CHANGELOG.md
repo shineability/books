@@ -7,47 +7,221 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- **The corpus layer is gone.** `~/books` is itself the one search engine:
+  `documents_dir` points straight at `sources/`, so converting a book into
+  `sources/<slug>/` is now the whole of adding it. Removed with the layer:
+  `corpora/`, each corpus's mirrored `documents/`, `sources.txt`, `books sync`,
+  and every `<corpus>` argument. 0.1.0 shipped a design that could hold several
+  independent engines side by side. It only ever held one — and one is the
+  sensible number, since a second engine means a second daemon at roughly
+  0.7 GB resident to separate books that a `category` filter already separates
+  perfectly. Everything else paid for that unused generality: every command
+  named a corpus, every document explained one.
+- The mirror was the expensive half, and it rested on a claim that is false.
+  Copying `sources/` into a corpus's `documents/` was justified by "the server
+  refuses to index a file outside `documents_dir`" — but that check
+  (`security.py:150`) guards the MCP tool surface, where a client hands the
+  server an arbitrary filepath. The bulk indexer never reaches it: it walks with
+  `os.walk(followlinks=True)`, stores the *unresolved* path as a chunk's
+  `source`, and derives the category from that same string. The copy therefore
+  bought nothing and cost drift — two trees that can disagree, a mirror to keep
+  them equal, and a staleness check to notice when it had not. One tree needs
+  none of the three, and makes "converted but never enrolled" unrepresentable.
+- **The engine moved under `~/books` too.** knowledge-rag was pip-installed into
+  a venv at `~/knowledge-rag`, a directory that had also been the old data root —
+  so it read as a leftover while actually holding the only copy of the running
+  program. It is now `~/books/engine`, recreated from a `pip freeze` of the old
+  one so all 106 dependency versions are identical (chromadb 1.5.9, fastembed
+  0.8.0, onnxruntime 1.29.0, mcp 2.1.1), verified serving 1341 chunks before the
+  old root was deleted. That reclaimed 174 MB of dead data alongside it, and
+  removed a stale `config.yaml` that a run with no `KNOWLEDGE_RAG_DIR` would
+  silently fall back to — starting a healthy-looking daemon over an empty index.
+  `books-env`'s default path moved with it; the file itself is still the
+  override, because a venv cannot be relocated without being rebuilt.
+- Index health, daemon control and `books rebuild` now address the one index
+  rather than a named one. `books --list` prints a `BOOKS` section and an
+  `INDEX` section; the interactive screen lists books under a single index row.
+
 ### Added
 
+- **`books reindex <slug>` reindexes one book instead of the whole library.**
+  Adding or correcting a single book used to cost a full re-embed of every book,
+  because neither `reindex` nor `rebuild` has a per-book form — `{"force": true}`
+  re-embeds the library whatever you pass it. This marks the book's markdown and
+  waits for the daemon's watcher, which skips any file whose mtime and size still
+  match and evicts a document's old chunks before writing new ones. Measured on a
+  4-book library: 10 files in 40s against 45 files in 505s, with the reindexed
+  book at 131 chunks before and after, 131 of them distinct.
 - `books catalog` lists every indexed book with the `category` that addresses it
-  in a search, the corpus serving it and whether it is searchable at all. A book
-  belonging to no corpus is reported as such rather than silently listed, since
-  the category filter is applied by a corpus daemon and a source outside one
-  cannot be reached.
+  in a search, and whether it is searchable at all. A book the daemon has no
+  category mapping for is reported as such rather than silently listed, because
+  a scoped search against it comes back empty.
 - `books catalog --json` emits the same inventory as JSON, so a script or a skill
   can name a book without reimplementing the on-disk layout and going stale when
   it changes.
 - A source now carries the `title` and `author` from its own `book.json`. A
   source with no profile, or a malformed one, keeps its slug as a label instead
   of failing the scan.
-- `books rebuild <corpus>` deletes a corpus's index and builds it again from
-  `documents/`. The corpus is down while it runs and every book in it is
-  re-embedded, but it is the only route that also rewrites what was baked into a
-  chunk when it was first indexed — the `category` it is filed under, and its
-  source path.
-- `books reindex <corpus> [--full]` asks a running daemon to reindex in place,
-  from the command line, printing progress until it finishes. This previously
-  existed only as a key in the interactive screen. Its help says to prefer
-  `rebuild`: see below.
+- `books rebuild` deletes the index and builds it again from `sources/`. Search
+  is down while it runs and every book is re-embedded, but it is the only route
+  that also rewrites what was baked into a chunk when it was first indexed — the
+  `category` it is filed under, and its source path.
+- `books reindex [--full]` asks a running daemon to reindex in place, from the
+  command line, printing progress until it finishes. This previously existed
+  only as a key in the interactive screen. Its help says to prefer `rebuild`:
+  see below.
 - `books serve` now reports documents on disk that the index has never seen, and
   offers to clear the index so the daemon builds them in on the way up. A daemon
   arms its file watcher for future changes and never looks at what is already
-  there, so the sequence that avoids the watcher racing a sync — stop, add, serve
-  — used to leave a new book converted, mirrored and invisible to every search.
-  The offer is a prompt rather than an assumption, because accepting it takes the
-  corpus down for minutes; a run with no terminal declines and serves what exists.
+  there, so a book converted while the daemon was down stayed invisible to every
+  search. The offer is a prompt rather than an assumption, because accepting it
+  takes search down for minutes; a run with no terminal declines and serves what
+  exists.
+
+- **A book with less structure now converts instead of being refused.** Where the
+  outline carries no chapter labels and no opening page prints one, the outline is
+  taken at face value: every body entry is a chapter in order, and trailing entries
+  whose own titles name them (`appendix`, `afterword`, `conclusion`, `glossary`,
+  `bibliography`, `further reading`, …) become appendices. This was the single
+  biggest blocker — ten of seventeen candidate PDFs derived zero chapters and were
+  unimportable, including books whose text and typography were perfectly clean.
+  Segmentation and citation degrade independently, because they are independent:
+  one book here has a flawless 22-chapter outline and no printed folios at all.
+- **A book that prints no page numbers cites its PDF page and says so.** Below 15%
+  folio agreement there is no printed page to name, and an offset derived from a
+  handful of stray numerals puts a confident-looking wrong page on every citation.
+  Such a book now emits `(PDF p. 30)`, reusing the form bind already emits for
+  roman-numbered front matter. Existing books are unaffected: the mode is read from
+  the profile, and a profile written before this change does not carry it.
+- Both fallbacks are reported by `books add` as concerns. The chapter fallback
+  empties `unlabelled`, which used to be the only thing that spoke up, so without
+  this the strongest guess in the pipeline would also have been the quietest.
 
 ### Fixed
 
-- `books add` now registers the new book in the corpus's `category_mappings`.
-  Being listed in `sources.txt` gets a book indexed but not *addressable*: the
-  daemon rejects a category it has no mapping for and files those chunks under
-  `general`. The first book added this way went in as 634 `general` chunks, was
-  refused by every scoped search, and was still reported `searchable: true` by
-  `books catalog` — the field `/books-link` writes into a project's CLAUDE.md.
-- `books add` rebuilds the corpus index, instead of closing with
-  `now run: books restart`. A restart indexes nothing, so that advice produced a
-  book that had been converted and mirrored but never entered the index.
+- **`books reindex` works again.** It had failed every attempt, indexing 0 or 1
+  files and erroring on the rest with `(code: 522) disk I/O error`, which reads
+  as failing hardware and is not. The cause was the journal mode: knowledge-rag
+  set `PRAGMA journal_mode=WAL` on a database ChromaDB owns, and Chroma never
+  sets `journal_mode` itself — so it opens an unconfigured pool of ten
+  connections plus a background compactor against whatever mode it finds, while
+  pinning its own in-memory branch to a single connection. Under WAL those
+  pooled readers hold snapshots while checkpoints relocate frames, and
+  compaction dies with `SQLITE_IOERR_SHORT_READ`. One identical 45-file reindex:
+  `wal` gave 0 indexed / 45 errors, `delete` gave 45 indexed / 0 errors. It also
+  explains why `books rebuild` always worked — it deletes `data/` and lets Chroma
+  create a database that stays in the default mode.
+- **The daemon now refuses to start on a WAL database.** `books serve` pins
+  `chroma.sqlite3` back to `delete` before python can open it, and says so in
+  `daemon.log`. The engine-side fix lives in site-packages, so
+  `pip install -U knowledge-rag` would restore the WAL line — and the restored
+  code re-applies WAL on every start, meaning the bug returns by itself rather
+  than merely losing a safeguard. This guard is the half that lives in version
+  control.
+- **Words no longer run together where a font changes.** poppler keeps the space
+  that ends a word *inside* the span when the next word switches face, so
+  `'dents elected him as '` and `'Teacher of the Year'` arrive as two spans
+  meeting at a gap of 0 pixels. `spans()` stripped that trailing space and the
+  join test — a space only where the gap exceeds 2px — could not see it, so the
+  page said `asTeacher`, a word no query will ever match. Spans now carry whether
+  they ended in whitespace, and the join restores it. Re-converting the library
+  added 213 spaces to object-design-style-guide and 50 to nes-book, removing
+  none; the run-together count fell 24 → 8 and 39 → 17 in the two worst books,
+  the remainder being genuine camelCase identifiers. Every changed line differs
+  from its predecessor by whitespace alone.
+
+- **A PDF with no bookmark outline converts as a single unit** instead of dying
+  with `TypeError: 'NoneType' object is not iterable`. There is nothing to cut
+  such a book into chapters with, so it becomes one file over whatever range the
+  profile gives — headings, code fences and page citations still come from the
+  measured typography, which never depended on the outline. The unit is named for
+  the book rather than reusing the front-matter label, because that name is
+  emitted as the file's own `# ` heading and would otherwise put a false one at
+  the top of every chunk in the book.
+
+- **Conversion is deterministic.** A row whose spans tied on kind had the tie
+  broken by `set` iteration order, and Python randomises string hashing per
+  process — so the same PDF converted to different bytes from one run to the
+  next. One file in 129 across the library was affected, which is rare enough to
+  look like a bug in whatever else changed: it was caught only because a
+  regression gate flagged a file, stopped flagging it, then flagged it again with
+  nothing in between. That gate compares conversions byte for byte, so the defect
+  quietly made the project's main correctness check probabilistic. Ties now go to
+  the leftmost span, the row already being sorted by x.
+
+- **Poppler's XML is sanitised before parsing.** `pdftohtml` copies PDF strings
+  through without transcoding, so a document that stores a filename as UTF-16
+  leaves a raw byte-order mark inside a stream declared UTF-8, and ElementTree
+  rejects the entire document over those two bytes. A 191-page book was
+  unimportable for exactly that reason and now converts at full quality. Only byte
+  runs that are not UTF-8 are dropped — decoding with `errors="replace"` and
+  deleting every U+FFFD looks equivalent and is not, because poppler emits that
+  character itself for a glyph it cannot map, and removing those silently altered
+  the text of a book that had nothing wrong with it.
+
+- **A superscript footnote marker no longer kills a whole derivation.** The
+  folio vote gated on `str.isdigit()`, which is true for `¹²³` — characters
+  `int()` then refuses, so `books add` died with
+  `invalid literal for int() with base 10: '¹'` on any book that prints one near
+  a margin. Four of seventeen candidate PDFs were unimportable for this reason
+  alone. `isdecimal()` is the test that matches what `int()` accepts.
+- **`offset_confidence` counts every page, not only the pages that voted.** The
+  old denominator inverted the signal it exists to give: a book whose folios
+  barely extract scored `1.00` off a single vote — the least trustworthy
+  derivation in the set reporting as the most certain — while three books known
+  to be correct scored 0.53-0.60 and one of them tripped the concern threshold.
+  Measured against every page, the three known-good books land at 0.92-0.99 and
+  the book whose offset was plainly wrong lands at 0.00. The concern threshold
+  moves with the scale, 0.35 to 0.50, and an empty vote count no longer raises
+  `IndexError` out of `most_common`.
+- **The text column ignores hanging list markers.** A numbered item sets its
+  marker left of the column (x=51 against a column at x=85), and the column was
+  `min()` over the page's prose, so one such line dragged the minimum out from
+  under every other line: all 22 lines of the page read as indented first lines
+  and the page came out one fragment per line, hyphens unjoined. In one chapter
+  that was 101 broken words; it is now 5. Markers do not vote. Deliberately
+  narrower than voting the column by mode, which was tried and backed out for
+  merging paragraphs in a book whose indents outnumbered its flush lines.
+
+- **A paragraph break is now measured against the book's own leading.** The
+  threshold was a fixed 26px, which is a threshold in someone else's units: it
+  suited books setting 15pt type at 19-20px line pitch, and read *every line* of
+  an 18pt book at 27px pitch as its own paragraph. The result was one
+  sentence-fragment per line with hyphens left unjoined — `paral-` / `ysis`
+  never matches a query for "paralysis". bind now measures the modal line pitch
+  and breaks above 1.35x it: 27 and 54 for that book, nothing between. Both
+  previously converted books re-convert byte-identically, their thresholds
+  landing at 27 and 26.
+- **A span that is nothing but a glyph is a list marker**, whatever face drew it.
+  The bullet test was a font-*family* test, so it could not see a marker set in
+  the body face. Those spans read as prose hanging 32px into the margin, which
+  captured the text column for the whole page and made every real line an
+  indented first line — the same fragmentation, by a second route.
+- **A failed conversion no longer leaves a half-book behind.** Converting into
+  `sources/` *is* enrolling, so a run that died partway left a directory holding
+  a profile and poppler's XML but no markdown, listed as a source with nothing in
+  it. `books add` now removes a directory it created; one that already existed is
+  never touched, so re-converting an existing book cannot delete its markdown.
+- **A source is measured by its markdown alone.** `book.json` and the poppler XML
+  beside it are not documents — `supported_formats` is `.md` — but they were
+  counted, so a book that failed to convert reported "2 files, 336K" and read as
+  healthy.
+- **Health warnings no longer claim more than they know.** A book with no category
+  mapping was reported as "indexed as `general`", but whether it is in the index
+  at all depends on when it was converted relative to the last build. What is
+  always true is that no scoped search can name it, so that is what is said now.
+  A source with no markdown is reported separately, as the failed conversion it is.
+- `books add` now registers the new book's category. Getting a book indexed does
+  not make it *addressable*: the daemon rejects a category it has no mapping for
+  and files those chunks under `general`. The first book added this way went in
+  as 634 `general` chunks, was refused by every scoped search, and was still
+  reported `searchable: true` by `books catalog` — the field `/books-link`
+  writes into a project's CLAUDE.md.
+- `books add` rebuilds the index, instead of closing with `now run: books
+  restart`. A restart indexes nothing, so that advice produced a book that had
+  been converted but never entered the index.
 
 ### Known issues
 

@@ -46,9 +46,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         xml = os.path.join(tmp, "book.xml")
-        with open(xml, "wb") as fh:
-            subprocess.run(["pdftohtml", "-xml", "-i", "-stdout", pdf],
-                           stdout=fh, check=True, stderr=subprocess.DEVNULL)
+        derive.pdf_to_xml(pdf, xml)
         try:
             measured = derive.derive(xml)
         except Exception as exc:
