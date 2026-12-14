@@ -288,16 +288,20 @@ fn parse_convert(stdout: &str, dir: PathBuf) -> Result<ConvertReport> {
 /// until a scoped search comes back empty. `register_category` and `convert` are
 /// private now, so this is the only way in.
 ///
-/// `announce` is called the moment the category is written, because conversion
-/// then runs silently for minutes and that line is the only sign it started.
+/// `registered` runs when the category is new, after it is written and before
+/// anything is converted, and an error from it stops the add. Writing the mapping
+/// is not enough while a daemon runs: knowledge-rag reads `category_mappings` only
+/// at startup, so its watcher would file the new book under `general` all the
+/// same. The caller restarts a running daemon here, and announces the step,
+/// because conversion then runs silently for minutes.
 pub fn add(
     kb_root: &Path,
     p: &Profile,
-    announce: impl Fn(&str),
+    registered: impl FnOnce(&str) -> Result<()>,
 ) -> Result<ConvertReport> {
     crate::discover::ensure_config(kb_root)?;
     if register_category(kb_root, &p.slug)? {
-        announce(&p.slug);
+        registered(&p.slug)?;
     }
     convert(kb_root, p)
 }
@@ -527,6 +531,28 @@ query_expansion_groups:
         assert!(register_category(&dir, "ods").unwrap());
         let out = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
         assert!(out.contains("category_mappings:\n  ods: ods\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The step between registering and converting is where a running daemon
+    /// gets restarted. It must see the category already written and nothing
+    /// converted yet, and a failure there must stop the add before any markdown
+    /// appears for the watcher to file under `general`.
+    #[test]
+    fn a_new_category_is_written_before_conversion_and_a_failed_step_stops_the_add() {
+        let dir = std::env::temp_dir().join(format!("books-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = add(&dir, &profile(), |slug| {
+            let cfg = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+            assert!(cfg.contains(&format!("  {slug}: {slug}\n")), "registered first");
+            assert!(!dir.join("sources").join(slug).exists(), "nothing converted yet");
+            anyhow::bail!("daemon would not restart")
+        })
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "daemon would not restart");
+        assert!(!dir.join("sources/nes-book").exists(), "no conversion after a failure");
         std::fs::remove_dir_all(&dir).ok();
     }
 

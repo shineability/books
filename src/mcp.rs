@@ -117,6 +117,38 @@ impl Client {
     }
 }
 
+/// Whether the daemon is ready for tool calls, not merely listening.
+///
+/// knowledge-rag 5.2 answers on its port while it still checks the index at
+/// startup, and a search in that window comes back `status: repairing` with no
+/// results. It reports the end on `/readyz`: 503 until then, 200 after. Versions
+/// before it have no `/readyz`, so their 404 means listening is all there is.
+pub fn ready(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let request = format!("GET /readyz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    // Only the status line: `Response::read` treats every non-2xx as an error,
+    // and here a 404 is an answer.
+    let mut line = String::new();
+    if BufReader::new(stream).read_line(&mut line).is_err() {
+        return false;
+    }
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .is_some_and(ready_status)
+}
+
+fn ready_status(status: u16) -> bool {
+    status == 200 || status == 404
+}
+
 struct Response {
     status: u16,
     headers: Vec<(String, String)>,
@@ -226,6 +258,39 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serve one HTTP response with `status` on a free port, and return the port.
+    fn serve_once(status: &'static str) -> u16 {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                );
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_daemon_still_checking_its_index_is_not_ready() {
+        assert!(!ready(serve_once("503 Service Unavailable")));
+    }
+
+    #[test]
+    fn a_daemon_that_says_ready_is_ready() {
+        assert!(ready(serve_once("200 OK")));
+    }
+
+    /// 4.8.5 has no `/readyz`; listening is all it can tell us.
+    #[test]
+    fn a_daemon_without_readyz_counts_as_ready() {
+        assert!(ready(serve_once("404 Not Found")));
+    }
 
     #[test]
     fn decodes_a_chunked_body() {

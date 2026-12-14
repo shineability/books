@@ -184,6 +184,30 @@ pub fn running(port: u16) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the daemon has finished an indexing pass and is idle.
+///
+/// knowledge-rag 4.9 and later build an empty index on a background thread, so
+/// the daemon answers while it indexes, and the end of that build shows up only
+/// here: `active` turns false and `last_result` appears. The log line that
+/// [`crate::engine_log::is_initial_index_done`] matches is gone from those
+/// versions. An unreachable daemon has not finished anything.
+pub fn indexed_and_idle(port: u16) -> bool {
+    let Ok(client) = Client::connect(port) else {
+        return false;
+    };
+    client
+        .call("get_reindex_status", json!({}))
+        .is_ok_and(|s| pass_finished(&s))
+}
+
+/// `active: false` alone is not enough: right after a start, before the
+/// background build has begun, the daemon is idle without having indexed anything.
+fn pass_finished(status: &Value) -> bool {
+    let r = status.get("reindex").unwrap_or(&Value::Null);
+    r.get("active").and_then(Value::as_bool) == Some(false)
+        && r.get("last_result").is_some_and(|v| !v.is_null())
+}
+
 fn parse_progress(r: &Value) -> Progress {
     let n = |k: &str| r.get(k).and_then(Value::as_u64).map(|v| v as usize);
     Progress {
@@ -214,14 +238,22 @@ fn summarise(result: Option<&Value>) -> String {
     };
     let n = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0);
     let mut parts = vec![format!("{} indexed", n("indexed"))];
+    // 4.9 and later count a re-embedded file that was already in the index as
+    // `updated`, not `indexed`, so a forced reindex of 48 files reads `0 indexed`
+    // without this.
+    if n("updated") > 0 {
+        parts.push(format!("{} updated", n("updated")));
+    }
     if n("skipped") > 0 {
         parts.push(format!("{} unchanged", n("skipped")));
     }
     if n("errors") > 0 {
         parts.push(format!("{} errors", n("errors")));
     }
-    if n("total_chunks") > 0 {
-        parts.push(format!("{} chunks", n("total_chunks")));
+    // 4.8.5 reports `total_chunks`, later versions `chunks_added`.
+    let chunks = n("total_chunks").max(n("chunks_added"));
+    if chunks > 0 {
+        parts.push(format!("{chunks} chunks"));
     }
     parts.join(", ")
 }
@@ -230,9 +262,9 @@ fn summarise(result: Option<&Value>) -> String {
 /// book, or until `timeout`. Returns how many it saw.
 ///
 /// `books add` does not index anything itself, and the tools that look like they
-/// are for that are both wrong for it. `reindex_documents {"force": true}` failed
-/// every attempt until the WAL journal-mode fix of 2026-09-07, and still depends
-/// on a patch a knowledge-rag upgrade would undo — the watcher does not.
+/// are for that are both wrong for it. `reindex_documents {"force": true}`
+/// re-embeds the whole library whatever it is given, and on knowledge-rag before
+/// 4.9 it failed every attempt.
 /// `add_document` **appends** rather than replaces, so
 /// calling it on a file the watcher has already picked up stores every chunk of
 /// that file twice — 268 rows for 134 distinct texts, invisible in any count and
@@ -451,6 +483,28 @@ fn hit(r: &Value) -> Hit {
 mod tests {
     use super::*;
 
+    // The three states knowledge-rag 5.2 reported across a 48-file first build.
+
+    #[test]
+    fn a_build_in_progress_is_not_finished() {
+        let s = json!({"reindex": {"active": true, "operation": "incremental",
+                                   "percent": 50, "last_result": null}});
+        assert!(!pass_finished(&s));
+    }
+
+    #[test]
+    fn an_idle_daemon_that_has_indexed_nothing_is_not_finished() {
+        let s = json!({"reindex": {"active": false, "operation": null}});
+        assert!(!pass_finished(&s));
+    }
+
+    #[test]
+    fn an_idle_daemon_with_a_result_has_finished() {
+        let s = json!({"reindex": {"active": false, "last_result":
+                       {"total_files": 48, "indexed": 48, "errors": 0}}});
+        assert!(pass_finished(&s));
+    }
+
     /// A `sources/<slug>/` holding two markdown files and one non-markdown file.
     fn book_at(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("kbtouch-{name}-{}", std::process::id()));
@@ -530,5 +584,13 @@ mod tests {
         assert_eq!(summarise(Some(&r)), "23 indexed, 678 chunks");
         let r = json!({ "indexed": 1, "skipped": 22, "errors": 2 });
         assert_eq!(summarise(Some(&r)), "1 indexed, 22 unchanged, 2 errors");
+    }
+
+    /// What knowledge-rag 5.2 returned for a forced reindex of 48 files.
+    #[test]
+    fn summarises_a_reindex_that_updated_every_file() {
+        let r = json!({ "total_files": 48, "indexed": 0, "updated": 48, "skipped": 0,
+                        "errors": 0, "chunks_added": 1238, "chunks_removed": 1238 });
+        assert_eq!(summarise(Some(&r)), "0 indexed, 48 updated, 1238 chunks");
     }
 }

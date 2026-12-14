@@ -101,6 +101,9 @@ const MIN_TREE_W: u16 = 24;
 /// chunks took minutes; a bigger corpus is allowed a lot longer.
 const FIRST_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// How often a first build asks the daemon whether it has finished.
+const FIRST_BUILD_PROBE: Duration = Duration::from_secs(3);
+
 /// How long SIGTERM gets before SIGKILL, and how long SIGKILL gets before the
 /// daemon is declared beyond help.
 ///
@@ -125,6 +128,8 @@ enum Pending {
         pid: u32,
         log_offset: u64,
         since: Instant,
+        /// When the daemon was last asked through `get_reindex_status`.
+        probed: Instant,
     },
     /// SIGTERM sent; respawn once the process is actually gone.
     Restarting { pid: u32, since: Instant },
@@ -290,11 +295,6 @@ struct App {
     /// resize keys. The measurement is what a fresh library gets; this is the
     /// user disagreeing with it, and it survives a refresh.
     width_adjust: i16,
-    /// Why the journal-mode guard could not do its job at the last spawn, if it
-    /// could not. Sticky rather than recomputed: it is a fact about a start that
-    /// already happened, and the consequence — a reindex dying with what looks
-    /// like disk failure — arrives long afterwards.
-    journal: Option<String>,
     /// The daemon this process spawned. Held only so it can be reaped: an exited
     /// child that is never waited on stays a zombie, and a zombie still answers
     /// `kill(pid, 0)`, which would stall every transition below.
@@ -323,7 +323,6 @@ impl App {
             log: Vec::new(),
             log_scroll: 0,
             width_adjust: 0,
-            journal: None,
             child: None,
         };
         app.clamp_selection();
@@ -478,15 +477,6 @@ impl App {
         self.width_adjust = (self.width_adjust + delta).clamp(-40, 80);
     }
 
-    /// Remember a journal-mode failure so the attention pane can show it, and
-    /// clear the note when a later start goes cleanly.
-    fn note_journal(&mut self, journal: daemon::Journal) {
-        self.journal = match journal {
-            daemon::Journal::Failed(why) => Some(why),
-            _ => None,
-        };
-    }
-
     fn selected_source(&self) -> Option<&Source> {
         self.library.sources.get(self.selected)
     }
@@ -574,8 +564,7 @@ impl App {
         let fresh = ix.chunks.unwrap_or(0) == 0;
         let log_offset = daemon::log_len(&ix.root);
         match daemon::spawn(&ix.root, &self.env) {
-            Ok((child, journal)) => {
-                self.note_journal(journal);
+            Ok(child) => {
                 let pid = child.id();
                 self.child = Some(child);
                 if fresh {
@@ -583,6 +572,7 @@ impl App {
                         pid,
                         log_offset,
                         since: Instant::now(),
+                        probed: Instant::now(),
                     });
                     self.status = "first build — indexing, then restarting".into();
                 } else {
@@ -699,8 +689,15 @@ impl App {
                 pid,
                 log_offset,
                 since,
+                probed,
             } => {
-                if daemon::indexed_since(&root, log_offset) {
+                // 4.8.5 prints the end of the build to the log; 4.9 and later
+                // report it only through the MCP status, which is a network call,
+                // so it is asked every few seconds rather than on every tick.
+                let probe = probed.elapsed() >= FIRST_BUILD_PROBE;
+                let done = daemon::indexed_since(&root, log_offset)
+                    || (probe && daemon::listening(port) && job::indexed_and_idle(port));
+                if done {
                     daemon::term(pid);
                     self.status = "indexed — restarting to build BM25 once".into();
                     self.pending = Some(Pending::Restarting {
@@ -715,6 +712,7 @@ impl App {
                         pid,
                         log_offset,
                         since,
+                        probed: if probe { Instant::now() } else { probed },
                     });
                 }
             }
@@ -724,8 +722,7 @@ impl App {
                 } else {
                     daemon::clear_stale_lock(&root, pid);
                     match daemon::spawn(&root, &self.env) {
-                        Ok((child, journal)) => {
-                            self.note_journal(journal);
+                        Ok(child) => {
                             let new_pid = child.id();
                             self.child = Some(child);
                             self.pending = Some(Pending::Starting {
@@ -752,7 +749,11 @@ impl App {
             Pending::Starting { pid, since } => {
                 // Both, not either: the port proves it can serve, the lock proves
                 // the process serving is the one we just started.
-                if daemon::serving_pid(&root) == Some(pid) && daemon::listening(port) {
+                // And ready: 5.2 listens before it has finished checking the index.
+                if daemon::serving_pid(&root) == Some(pid)
+                    && daemon::listening(port)
+                    && crate::mcp::ready(port)
+                {
                     self.status = format!("up on :{port}");
                     changed = true;
                 } else if !daemon::alive(pid) {
@@ -791,7 +792,8 @@ impl App {
     /// still answers `kill(pid, 0)` — every transition above would stall on it.
     fn reap(&mut self) {
         if let Some(child) = self.child.as_mut()
-            && matches!(child.try_wait(), Ok(Some(_)))
+            // Err means `daemon::alive` already reaped it: gone all the same.
+            && !matches!(child.try_wait(), Ok(None))
         {
             self.child = None;
         }
@@ -1248,12 +1250,6 @@ impl App {
                     tilde(&self.env.python),
                     tilde(&env::path(&self.library.root))
                 ),
-                Style::new().fg(Color::Red),
-            ));
-        }
-        if let Some(why) = &self.journal {
-            out.push(Line::styled(
-                format!("{why} — a reindex may fail with (code: 522) disk I/O error"),
                 Style::new().fg(Color::Red),
             ));
         }

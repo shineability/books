@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-ENGINE_VERSION="4.8.5"
+ENGINE_VERSION="5.2.0"
 LABEL="local.books"
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
@@ -88,37 +88,6 @@ if [ "$installed" != "$ENGINE_VERSION" ]; then
 else
   ok "knowledge-rag $ENGINE_VERSION already installed"
 fi
-
-# knowledge-rag sets PRAGMA journal_mode=WAL on Chroma's database at every start,
-# and under WAL a reindex fails with "(code: 522) disk I/O error". See the README.
-# The path comes from the venv, not from importing the package: an import from the
-# wrong directory makes knowledge-rag create its default folders there.
-say "Pinning the engine to DELETE journal mode"
-server_py="$(ls "$VENV"/lib/python3.*/site-packages/mcp_server/server.py 2>/dev/null | head -n 1 || true)"
-[ -n "$server_py" ] || fail "knowledge-rag's mcp_server/server.py not found under $VENV"
-"$PY" -I - "$server_py" <<'PY'
-import sys
-path = sys.argv[1]
-wal = 'conn.execute("PRAGMA journal_mode=WAL;")'
-delete = 'conn.execute("PRAGMA journal_mode=DELETE;")'
-# The stock log line would go on announcing WAL after the pragma stops setting it.
-said = 'print("[INFO] ChromaDB SQLite: WAL mode enabled")'
-says = 'print("[INFO] ChromaDB SQLite: DELETE journal mode (WAL breaks Chroma\'s pool)")'
-src = open(path).read()
-if wal not in src and delete in src and said not in src:
-    print("    already patched")
-    sys.exit(0)
-if wal in src:
-    if src.count(wal) != 1:
-        sys.exit(f"expected exactly one WAL line in {path}, found {src.count(wal)}: "
-                 "this is not the knowledge-rag version the patch was written for")
-    src = src.replace(wal, delete)
-src = src.replace(said, says)
-if wal in src or delete not in src:
-    sys.exit(f"patch did not apply to {path}")
-open(path, "w").write(src)
-print("    patched", path)
-PY
 
 # books reads the interpreter from here. It writes a default on its own, but that
 # default assumes ~/books, so a root elsewhere needs it written out.

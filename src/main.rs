@@ -107,10 +107,9 @@ USAGE
                           against 505s to re-embed a 4-book library.
   books reindex [--full]  with no slug, reindex the WHOLE library in place. Buys
                           no downtime, not less work: it re-embeds every book,
-                          same as rebuild. Broken until 2026-09-07 by a WAL
-                          journal-mode conflict with ChromaDB; a knowledge-rag
-                          upgrade reintroduces it, and the symptom is
-                          `0 indexed, N errors`. See README.
+                          same as rebuild. Needs knowledge-rag 4.9 or later:
+                          older engines fail it with `0 indexed, N errors`.
+                          See README.
   books catalog [--json]  list every indexed book with its category, for
                           scripts. Claude finds the same slugs on its own
                           through the server's list_categories tool
@@ -236,9 +235,15 @@ fn add_cmd() -> Result<()> {
     }
 
     // `ingest::add` registers the category before writing any markdown; see its
-    // doc for why that order is not negotiable.
+    // doc for why that order is not negotiable. A running daemon has to load the
+    // new mapping before the files appear, or its watcher files them as `general`.
     let report = ingest::add(&root, &profile, |slug| {
         println!("  registered category {slug}");
+        if library.index.daemon.is_running() {
+            println!("  restarting the daemon so it knows {slug} before the files appear");
+            println!("{}", ui::headless(ui::Action::Restart, Duration::from_secs(600))?);
+        }
+        Ok(())
     })?;
     println!(
         "  converted: {} files, {} figures, {} listings -> {}",
@@ -295,12 +300,11 @@ const WATCH_WAIT: Duration = Duration::from_secs(600);
 /// with `(code: 522) disk I/O error`, each ending in `Failed to build BM25
 /// index` and a daemon that answered every search with nothing until restarted.
 ///
-/// The cause was knowledge-rag setting `PRAGMA journal_mode=WAL` on a database
-/// ChromaDB owns and never configures for WAL — Chroma opens an unconfigured
-/// ten-connection pool plus a background compactor against it. Pinning it back
-/// to `DELETE` took the same 45-file reindex from 0 indexed / 45 errors to 45
-/// indexed / 0 errors. That fix lives in site-packages, so a knowledge-rag
-/// upgrade undoes it; rebuild stays the route that does not depend on it.
+/// The cause was knowledge-rag switching Chroma's database to WAL after Chroma
+/// had opened it with an unconfigured ten-connection pool plus a background
+/// compactor (upstream issue #200). 4.9.0 sets the mode before the client opens,
+/// and on 5.2 a forced reindex of 257 files ran to the end with 0 errors. An
+/// engine older than 4.9 still has the bug; rebuild never depended on the fix.
 ///
 /// `{"full_rebuild": true}` is a different call and a better one: it stages into
 /// a new collection and validates before swapping, so a failure refuses the swap

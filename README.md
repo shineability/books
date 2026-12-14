@@ -61,8 +61,7 @@ cd ~/Sites/books
 ./setup.sh
 ```
 
-`setup.sh` creates `~/books`, installs the search engine into a venv there and
-applies its one-line fix (see [the journal mode](#reindexing-one-book)). It runs
+`setup.sh` creates `~/books` and installs the search engine into a venv there. It runs
 `cargo install` and installs a keepalive that starts the daemon and restarts it if
 it stops answering. It is safe to run again. `./setup.sh --help` lists the
 switches that skip the binary or the keepalive.
@@ -85,7 +84,7 @@ converted copies of them, so it stays on your machine.
 | Rust | 1.88+ (edition and ratatui 0.30 need it) |
 | Python | 3.10+, standard library only — no packages to install |
 | poppler | `brew install poppler` — provides `pdftohtml` and `pdfinfo` |
-| A RAG backend | [knowledge-rag](https://pypi.org/project/knowledge-rag/) 4.8.5, in a venv at `~/books/engine` |
+| A RAG backend | [knowledge-rag](https://pypi.org/project/knowledge-rag/) 5.2.0, in a venv at `~/books/engine` |
 
 The converter has no Python dependencies on purpose. It reads poppler's XML and
 measures the page itself, so there is no model to download and no virtualenv to
@@ -123,22 +122,8 @@ and it needs its own interpreter:
 
 ```bash
 python3.12 -m venv ~/books/engine
-~/books/engine/bin/pip install knowledge-rag==4.8.5
+~/books/engine/bin/pip install knowledge-rag==5.2.0
 ```
-
-Then apply the one-line fix in the installed engine. In
-`~/books/engine/lib/python3.12/site-packages/mcp_server/server.py`, inside
-`_enable_wal_mode`:
-
-```diff
--        conn.execute("PRAGMA journal_mode=WAL;")
-+        conn.execute("PRAGMA journal_mode=DELETE;")
-```
-
-Without it a reindex fails with `(code: 522) disk I/O error`.
-[Reindexing one book](#reindexing-one-book) explains why. `pip install -U knowledge-rag`
-undoes it, and so does any reinstall. Run `./setup.sh --no-install
---no-keepalive` afterwards to put it back.
 
 `books` records that path in `~/books/books-env` and reads it on every start, so
 the venv can live anywhere. It cannot be *moved* once created, though — a venv
@@ -368,13 +353,13 @@ safer one as broken.
 | `F` | `reindex_documents {"full_rebuild": true}` | **2 of 3** | untested |
 | `books rebuild` | offline, clears and rebuilds | **5 of 5** | **5 of 5** |
 
-**Root cause, found 2026-09-07: the journal mode.** knowledge-rag's
-`_enable_wal_mode` set `PRAGMA journal_mode=WAL` on a database ChromaDB owns.
-Chroma never sets `journal_mode` anywhere — not in the Python package, not in
-`rust/sqlite/src/config.rs` — so it assumes the default and opens an
-unconfigured sqlx pool against it: ten connections plus a background compactor,
-while pinning its *in-memory* branch to one connection. Under WAL those pooled
-readers hold snapshots as checkpoints relocate frames, and compaction dies with
+### The root cause: the journal mode
+
+Found on 2026-09-07. knowledge-rag before 4.9 switched Chroma's database to
+WAL after Chroma had opened it. Chroma never sets `journal_mode` itself, so it
+opens an unconfigured sqlx pool against it: ten connections plus a background
+compactor. Under WAL those pooled readers hold
+snapshots as checkpoints relocate frames, and compaction dies with
 `SQLITE_IOERR_SHORT_READ`.
 
 One identical reindex, 4 books / 45 files, same daemon, one pragma changed:
@@ -384,15 +369,13 @@ journal_mode=wal      0 indexed, 45 errors, 468s, BM25 build failed
 journal_mode=delete  45 indexed,  0 errors, 505s, BM25 built with 1323 documents
 ```
 
-That also explains why `books rebuild` was 5 of 5 while `i` was 0 of 3: rebuild
-deletes `data/` and lets Chroma recreate the database *after* startup's pragma
-has run, so a rebuilt database stays in default mode for that process's life.
-
-The fix is one line in `mcp_server/server.py`, inside the installed engine, so
-**`pip install -U knowledge-rag` silently reverts it.** The old failures read
+Upstream fixed it in 4.9.0 ([issue #200](https://github.com/lyonzin/knowledge-rag/issues/200),
+[PR #201](https://github.com/lyonzin/knowledge-rag/pull/201)): the engine now
+sets WAL *before* the Chroma client opens. On 5.2.0 a forced reindex of 257 files
+ran under WAL with 0 errors, so `books` no longer patches the engine or resets the
+journal mode. On an engine older than 4.9 the old failures come back:
 `(code: 26) file is not a database` and `(code: 522) disk I/O error`, both
-ending in `Failed to build BM25 index`; seeing either again means the pragma is
-back.
+ending in `Failed to build BM25 index`. Upgrade the engine, or use `books rebuild`.
 
 Two dead ends, recorded so they are not retried. `automatically_purge=false`
 does **not** help — `purge_logs` reads that config at `sqlite_log.rs:469` before

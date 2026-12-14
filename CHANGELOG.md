@@ -10,14 +10,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Added
 
 - **`./setup.sh` sets up a new Mac in one command.** It creates `~/books`,
-  installs knowledge-rag 4.8.5 into a venv there, runs `cargo install` and loads
+  installs knowledge-rag 5.2.0 into a venv there, runs `cargo install` and loads
   a keepalive LaunchAgent (`contrib/local.books.plist`) that restarts the daemon
-  when `/health` stops answering. It also applies the engine's journal-mode fix,
-  which until now lived only in one machine's site-packages. Without it, a fresh
-  install sets `journal_mode=WAL` on every start, and under WAL a reindex fails
-  with `(code: 522) disk I/O error`. It is safe to run again, and puts the fix back
-  after a `pip install -U`. The README gains a Quick start and the one
-  `claude mcp add` line that lets Claude Code search the books.
+  when `/health` stops answering. It is safe to run again. The README gains a
+  Quick start and the one `claude mcp add` line that lets Claude Code search the
+  books.
 
 - **The three panes share their border rules.** `Block::merge_borders` arrived in
   ratatui 0.30 and composes crossing box-drawing characters into junctions, so the
@@ -56,6 +53,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **`books` runs on knowledge-rag 5.2.0.** `setup.sh` installs it and the README
+  names it. Version 4.9.0 fixed the WAL bug upstream (issue #200), so a forced
+  reindex works on the stock engine and no local patch is needed. An index built
+  on 4.8.5 opens on 5.2 as it is, without a reindex. A reindex on 5.2 makes about
+  16% fewer and larger chunks: 8,359 became 7,057 over the same 257 files.
 - **The reindex progress bar is a `Gauge`.** The hand-rolled `fn bar()` filled
   whole cells only; the widget fills in eighths, so 37% of 20 columns lands
   mid-cell instead of rounding. Its label carries the percentage, and the file
@@ -169,8 +171,37 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   empties `unlabelled`, which used to be the only thing that spoke up, so without
   this the strongest guess in the pipeline would also have been the quietest.
 
+### Removed
+
+- **The journal-mode guard is gone.** `books` no longer resets `chroma.sqlite3`
+  to `delete` before each start, and the screen no longer warns about the journal
+  mode. Since 4.9 the engine sets WAL before Chroma opens the database, and WAL
+  is then safe. On 5.2 the guard only made the engine switch back at every start.
+  On an engine older than 4.9, a forced reindex fails with `(code: 522)` again.
+  Upgrade the engine, or use `books rebuild`.
+
 ### Fixed
 
+- **`books serve` on an empty library finishes on knowledge-rag 4.9 and later.**
+  Those engines no longer log `Indexed N documents`, so the first build waited
+  for a line that never came. `books` now asks the daemon's `get_reindex_status`
+  every 3 seconds.
+- **`books add` with the daemon running no longer files the new book under
+  `general`.** The daemon reads `category_mappings` only at startup. Its watcher
+  stamped every chunk of the new book with the old mappings, so a scoped search
+  found nothing. 4.8.5 had the same bug. `books add` now restarts the
+  daemon after it writes the category and before it converts the book.
+- **A second restart in one run no longer reports `survived SIGKILL`.** An exited
+  daemon that nobody had waited on still looked alive to the kernel, and only the
+  screen that started it could reap it. `books add` restarts twice, so it hit
+  this every time. The liveness check now reaps its own exited children.
+- **"Up" now means ready to search.** knowledge-rag 5.2 listens before it has
+  checked its index, and a search in that window answers `repairing` with no
+  results. `books` now also waits for `/readyz` to answer 200. Older engines have
+  no `/readyz`, and their 404 counts as ready.
+- **The reindex summary counts updated files.** On 5.2 a forced reindex reports
+  every file as updated, not indexed, so the summary read `0 indexed`. It now
+  reads `0 indexed, 48 updated, 1238 chunks`.
 - **A fresh root gets a working `config.yaml` instead of failing or drifting.**
   `books add` stopped with `reading …/config.yaml` on a root that had none, and
   the daemon started without one, on knowledge-rag's defaults: port 8179,
