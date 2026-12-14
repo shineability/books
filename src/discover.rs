@@ -31,6 +31,28 @@ struct ServerSection {
 /// Default port knowledge-rag falls back to when `server.port` is absent (`config.py:757`).
 const DEFAULT_PORT: u16 = 8179;
 
+/// The config a root starts with, checked in as `config.example.yaml`.
+const CONFIG_TEMPLATE: &str = include_str!("../config.example.yaml");
+
+/// Write `<root>/config.yaml` from the template when there is none, creating the
+/// root if needed. Returns whether it wrote one; an existing file is never touched.
+///
+/// Both ways into a fresh root need it. `books add` registers the book's category
+/// in this file and failed with `reading …/config.yaml` before anything else.
+/// The daemon is worse, because it does not fail: without the file, knowledge-rag
+/// starts on its own defaults (port 8179, `./documents`, `./models_cache`). The
+/// keepalive then probes :8801, never gets an answer, and restarts the daemon
+/// every 60 seconds.
+pub fn ensure_config(root: &Path) -> Result<bool> {
+    let path = root.join("config.yaml");
+    if path.exists() {
+        return Ok(false);
+    }
+    fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+    fs::write(&path, CONFIG_TEMPLATE).with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
+}
+
 pub fn books_root() -> PathBuf {
     std::env::var_os("BOOKS_ROOT")
         .map(PathBuf::from)
@@ -416,6 +438,31 @@ pub fn health_label(h: Bm25Health) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh root must come up where the keepalive and Claude Code look for it,
+    /// not on knowledge-rag's default port.
+    #[test]
+    fn a_fresh_root_gets_a_config_serving_on_8801() {
+        let root = scratch("fresh").join("books");
+        assert!(ensure_config(&root).unwrap(), "nothing there, so it writes one");
+
+        let index = read_index(&root).unwrap();
+        assert_eq!(index.port, 8801);
+        assert!(index.categories.is_empty(), "no books yet");
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn an_existing_config_is_left_alone() {
+        let root = scratch("kept");
+        fs::write(root.join("config.yaml"), "server:\n  port: 8811\n").unwrap();
+
+        assert!(!ensure_config(&root).unwrap());
+        assert_eq!(read_index(&root).unwrap().port, 8811);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// A log accumulates across restarts. The nes corpus really did log 1356 first
     /// (the double-populate bug) and 678 after a restart fixed it; only the latter

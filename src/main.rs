@@ -112,7 +112,8 @@ USAGE
                           upgrade reintroduces it, and the symptom is
                           `0 indexed, N errors`. See README.
   books catalog [--json]  list every indexed book with its category, for
-                          scripts and for the /books-link skill
+                          scripts. Claude finds the same slugs on its own
+                          through the server's list_categories tool
   books --list            print books and index health
   books --render WxH [keys] [settle-secs]
                           draw one frame to stdout, for checking the layout

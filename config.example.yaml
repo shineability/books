@@ -1,0 +1,48 @@
+# books — the one knowledge base.
+#
+# `books` writes this file to <root>/config.yaml (~/books unless BOOKS_ROOT says
+# otherwise) the first time it finds none, so a fresh root starts on the right
+# port and folders instead of knowledge-rag's defaults. After that it is yours:
+# books only ever appends to category_mappings.
+#
+# The root IS the search engine: documents_dir points at sources/, so the
+# converted books are themselves the indexed documents. A book's directory name
+# under sources/ is the `category` that scopes a search to it, and it must also
+# appear in category_mappings below or the daemon files its chunks under
+# `general` and every scoped search misses them. `books add` registers it.
+#
+# Runs as a long-lived streamable-http daemon so any number of projects can opt in
+# by registering http://127.0.0.1:8801/mcp — one process, one writer, one watcher.
+# The interpreter that runs it is named in books-env.
+
+paths:
+  documents_dir: "./sources"
+  data_dir: "./data"
+  models_cache_dir: "./models"
+
+documents:
+  supported_formats:
+    - .md
+  exclude_patterns:
+    - "book-code"
+  chunking:
+    chunk_size: 1500        # long technical prose; the default 1000 cuts listings in half
+    chunk_overlap: 300
+
+search:
+  default_results: 5
+  max_results: 15
+
+server:
+  transport: "streamable-http"
+  host: "127.0.0.1"
+  port: 8801
+
+# One `slug: slug` line per book, written by `books add`.
+category_mappings:
+
+# Optional. Synonyms for keyword (BM25) recall: a query using one term also finds
+# a passage that spells out another. Uncomment and add your own.
+# query_expansion_groups:
+#   - ["ddd", "domain-driven design"]
+#   - ["cqrs", "command query responsibility segregation"]

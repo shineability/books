@@ -97,6 +97,8 @@ pub fn spawn(dir: &Path, env: &Env) -> Result<(Child, Journal)> {
     if !env.python.is_file() {
         bail!("no interpreter at {}", env.python.display());
     }
+    // Without it the engine starts on its own defaults rather than failing.
+    crate::discover::ensure_config(dir)?;
 
     let log = fs::File::options()
         .create(true)

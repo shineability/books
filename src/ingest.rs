@@ -268,8 +268,9 @@ fn parse_convert(stdout: &str, dir: PathBuf) -> Result<ConvertReport> {
 /// object-design-style-guide: 634 chunks tagged `general`, and
 /// `books catalog` reporting `searchable: true` over the top of it.
 ///
-/// The mapping is `slug: slug`. A book is its own category; nothing else would
-/// let `/books-link` write a project's CLAUDE.md from the catalog alone.
+/// The mapping is `slug: slug`. A book is its own category, so the slug that
+/// `books catalog` and the server's `list_categories` report is the very string
+/// a scoped search takes.
 ///
 /// Edited as text rather than round-tripped through a YAML serialiser, for the
 /// reason the corpus template exists: this file is meant to stay readable and
@@ -294,6 +295,7 @@ pub fn add(
     p: &Profile,
     announce: impl Fn(&str),
 ) -> Result<ConvertReport> {
+    crate::discover::ensure_config(kb_root)?;
     if register_category(kb_root, &p.slug)? {
         announce(&p.slug);
     }
@@ -508,6 +510,20 @@ query_expansion_groups:
     #[test]
     fn a_config_with_no_mapping_block_gains_one() {
         let dir = config_dir("cat3", "server:\n  port: 8801\n");
+        assert!(register_category(&dir, "ods").unwrap());
+        let out = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+        assert!(out.contains("category_mappings:\n  ods: ods\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The first book on a fresh root registers into the shipped template, whose
+    /// mapping block is empty and followed by a blank line and comments.
+    #[test]
+    fn the_first_book_registers_into_the_shipped_template() {
+        let dir = std::env::temp_dir().join(format!("books-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::discover::ensure_config(&dir).unwrap();
+
         assert!(register_category(&dir, "ods").unwrap());
         let out = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
         assert!(out.contains("category_mappings:\n  ods: ods\n"));

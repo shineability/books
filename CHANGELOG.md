@@ -161,6 +161,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **A fresh root gets a working `config.yaml` instead of failing or drifting.**
+  `books add` stopped with `reading …/config.yaml` on a root that had none, and
+  the daemon started without one, on knowledge-rag's defaults: port 8179,
+  `./documents`, `./models_cache`. The keepalive then probed :8801, got no answer
+  and restarted it every minute. Both now write the file from
+  `config.example.yaml` when it is missing, so a new root serves on :8801 from
+  `sources/`.
+- **`books --help` no longer points at the `/books-link` skill**, which no longer
+  exists. Claude finds the book slugs through the server's `list_categories` tool.
+
 - **A book that prints no page numbers no longer risks citing pages it does not
   have.** `citation` was read through a fallback chain of its own rather than the
   list of fields the converter measures, so a `book.json` already carrying the
