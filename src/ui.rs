@@ -12,10 +12,11 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::merge::MergeStrategy;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, HighlightSpacing, Padding, Paragraph, Row as TableRow, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Table, TableState,
+    Block, BorderType, Cell, Gauge, HighlightSpacing, Padding, Paragraph, Row as TableRow,
+    Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
 };
 use std::path::Path;
 use std::process::Child;
@@ -39,6 +40,38 @@ const LOG_LINES: usize = 400;
 enum Focus {
     Tree,
     Log,
+    /// The query pane, which owns the keyboard outright: every printable key is
+    /// text, so no action key can fire from under a cursor that is typing.
+    Query,
+}
+
+/// The search pane's state. Open or closed as a whole — a query without a pane
+/// to show it in is not a state this screen has.
+struct Query {
+    input: String,
+    /// The book the next search is scoped to, or `None` for the whole library.
+    /// The daemon enforces this filter, so scoping is not merely a ranking hint.
+    category: Option<String>,
+    /// The search in flight or last finished. `None` before the first one.
+    search: Option<job::Search>,
+    /// Rows scrolled past. Results run longer than the pane on any real query.
+    scroll: usize,
+    /// The furthest `scroll` may go before the pane is showing nothing. Only the
+    /// draw knows it — it depends on the pane's width, which decides how many
+    /// lines a snippet wraps to — so the draw records it for the keymap.
+    scroll_max: std::cell::Cell<usize>,
+}
+
+impl Query {
+    fn new(category: String) -> Self {
+        Self {
+            input: String::new(),
+            category: Some(category),
+            search: None,
+            scroll: 0,
+            scroll_max: std::cell::Cell::new(0),
+        }
+    }
 }
 
 /// Secondary text and chrome.
@@ -56,6 +89,13 @@ const SEL_BG: Color = Color::Indexed(237);
 
 /// The one accent. Reserved for the cursor and for work in progress.
 const ACCENT: Color = Color::Cyan;
+
+/// The sidebar's right-hand column: wide enough for "999 files".
+const META_W: u16 = 9;
+
+/// The narrowest the sidebar may be measured or nudged to. Below this a slug is
+/// unreadable and the pane is worth no rows at all.
+const MIN_TREE_W: u16 = 24;
 
 /// How long a first build may take before it is called a failure. Indexing 678
 /// chunks took minutes; a bigger corpus is allowed a lot longer.
@@ -202,10 +242,18 @@ pub fn render_once(width: u16, height: u16, keys: &str, settle: Duration) -> Res
 
     // The same poll the event loop runs, minus the terminal.
     let deadline = Instant::now() + settle;
-    let busy = |a: &App| a.pending.is_some() || a.job.as_ref().is_some_and(|j| !j.finished());
+    let busy = |a: &App| {
+        a.pending.is_some()
+            || a.job.as_ref().is_some_and(|j| !j.finished())
+            || a.query
+                .as_ref()
+                .and_then(|q| q.search.as_ref())
+                .is_some_and(|s| !s.finished())
+    };
     while busy(&app) && Instant::now() < deadline {
         app.poll_job()?;
         app.poll_pending()?;
+        app.poll_search();
         std::thread::sleep(TICK);
     }
     app.refresh()?;
@@ -215,22 +263,11 @@ pub fn render_once(width: u16, height: u16, keys: &str, settle: Duration) -> Res
     Ok(term.backend().to_string())
 }
 
-/// One line of the tree: the index, then the books it holds.
-///
-/// There used to be a fourth variant for sources belonging to no corpus. That
-/// state no longer exists — the daemon reads `sources/` directly, so every book
-/// on disk is in the index by definition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Row {
-    Index,
-    /// `sources[i]`.
-    Book(usize),
-}
-
 struct App {
     library: Library,
     env: env::Env,
-    rows: Vec<Row>,
+    /// Index into `library.sources`. The sidebar lists books and nothing else,
+    /// so there is no row model between the two.
     selected: usize,
     last_scan: Instant,
     status: String,
@@ -241,15 +278,18 @@ struct App {
     /// at roughly 3GB resident.
     job: Option<job::Job>,
     focus: Focus,
+    /// The search pane, while it is open.
+    query: Option<Query>,
     /// The daemon log. Four of the messages this screen can show end in "see
     /// daemon.log"; this is that log, so the sentence stops being a dead end.
     log: Vec<String>,
     /// Lines scrolled back from the tail. Zero means pinned to the newest line,
     /// which is where a startup or a first build is watched from.
     log_scroll: usize,
-    /// Whether the book rows under the index are hidden. A 24-row terminal
-    /// showing an attention pane has sixteen lines to spend.
-    collapsed: bool,
+    /// Columns added to (or taken off) the sidebar's measured width by the
+    /// resize keys. The measurement is what a fresh library gets; this is the
+    /// user disagreeing with it, and it survives a refresh.
+    width_adjust: i16,
     /// Why the journal-mode guard could not do its job at the last spawn, if it
     /// could not. Sticky rather than recomputed: it is a fact about a start that
     /// already happened, and the consequence — a reindex dying with what looks
@@ -269,7 +309,6 @@ impl App {
         let mut app = Self {
             library,
             env: environment,
-            rows: Vec::new(),
             selected: 0,
             last_scan: Instant::now(),
             status: if created {
@@ -280,13 +319,14 @@ impl App {
             pending: None,
             job: None,
             focus: Focus::Tree,
+            query: None,
             log: Vec::new(),
             log_scroll: 0,
-            collapsed: false,
+            width_adjust: 0,
             journal: None,
             child: None,
         };
-        app.rebuild_rows();
+        app.clamp_selection();
         Ok(app)
     }
 
@@ -304,6 +344,7 @@ impl App {
 
             self.poll_job()?;
             self.poll_pending()?;
+            self.poll_search();
 
             if self.last_scan.elapsed() >= REFRESH_EVERY {
                 self.refresh()?;
@@ -313,21 +354,35 @@ impl App {
 
     /// Returns true when the app should quit.
     fn on_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(true);
+        }
+        // Checked before anything else: while the query pane has focus a `q` is a
+        // letter of the question, not the quit key.
+        if self.focus == Focus::Query {
+            self.on_query_key(key);
+            return Ok(false);
+        }
         // A finished job stays on screen until acknowledged, so a run that ended
         // while you were looking elsewhere is not lost. Any key dismisses it.
         if self.job.as_ref().is_some_and(job::Job::finished) {
             self.job = None;
         }
         match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(true),
             KeyCode::Char('q') => return Ok(true),
             // From the log, Esc means "back to the tree" rather than "quit":
             // leaving the app is not what a reader of a stack trace wants next.
             KeyCode::Esc if self.focus == Focus::Log => self.focus = Focus::Tree,
             KeyCode::Esc => return Ok(true),
             KeyCode::Tab => {
+                // The query pane joins the cycle only while it is open, so tab
+                // never lands the cursor somewhere with nothing on screen.
                 self.focus = match self.focus {
+                    Focus::Tree if self.query.is_some() => Focus::Query,
                     Focus::Tree => Focus::Log,
+                    // Unreachable: the query pane handles its own keys, and binds
+                    // tab to widening the scope instead.
+                    Focus::Query => Focus::Log,
                     Focus::Log => Focus::Tree,
                 };
             }
@@ -343,11 +398,16 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
             KeyCode::End | KeyCode::Char('G') => {
-                self.selected = self.rows.len().saturating_sub(1);
+                self.selected = self.library.sources.len().saturating_sub(1);
             }
-            KeyCode::Enter | KeyCode::Char(' ') => self.toggle_collapsed(),
-            KeyCode::Left | KeyCode::Char('h') => self.set_collapsed(true),
-            KeyCode::Right | KeyCode::Char('l') => self.set_collapsed(false),
+            // The horizontal keys resize the split. They used to fold the book
+            // list away, which is what a sidebar too narrow to hold a slug was
+            // for; a sidebar measured to fit its longest slug does not need it.
+            KeyCode::Left | KeyCode::Char('h') => self.nudge_width(-2),
+            KeyCode::Right | KeyCode::Char('l') => self.nudge_width(2),
+            // Enter used to fold the tree. It now opens the pane that answers the
+            // question the whole index exists to answer.
+            KeyCode::Enter | KeyCode::Char('/') => self.open_query(),
             KeyCode::Char('r') => {
                 self.refresh()?;
                 self.status = "refreshed".into();
@@ -372,58 +432,50 @@ impl App {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        let anchor = self.rows.get(self.selected).map(|r| self.row_key(r));
+        // Books are keyed by slug, not by position: a conversion finishing during
+        // a refresh inserts a row alphabetically and would otherwise slide the
+        // cursor onto a different book.
+        let anchor = self.selected_source().map(|s| s.slug.clone());
         self.library = discover::scan(&discover::books_root())?;
-        self.rebuild_rows();
         if let Some(anchor) = anchor
-            && let Some(i) = self.rows.iter().position(|r| self.row_key(r) == anchor)
+            && let Some(i) = self.library.sources.iter().position(|s| s.slug == anchor)
         {
             self.selected = i;
         }
+        self.clamp_selection();
         self.last_scan = Instant::now();
         self.sync_log();
         Ok(())
     }
 
-    fn rebuild_rows(&mut self) {
-        let mut rows = vec![Row::Index];
-        if !self.collapsed {
-            rows.extend((0..self.library.sources.len()).map(Row::Book));
-        }
-        self.rows = rows;
-        if self.selected >= self.rows.len() {
-            self.selected = self.rows.len().saturating_sub(1);
-        }
-    }
-
-    /// A stable identity for a row, so a refresh can find it again.
-    fn row_key(&self, row: &Row) -> String {
-        match row {
-            Row::Index => "index".into(),
-            Row::Book(i) => format!("book:{}", self.library.sources[*i].slug),
-        }
+    fn clamp_selection(&mut self) {
+        self.selected = self
+            .selected
+            .min(self.library.sources.len().saturating_sub(1));
     }
 
     fn move_selection(&mut self, delta: isize) {
-        if self.rows.is_empty() {
+        if self.library.sources.is_empty() {
             return;
         }
-        let n = self.rows.len() as isize;
+        let n = self.library.sources.len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(n) as usize;
+
+        // Keep an open, book-scoped query on the book under the cursor, so moving
+        // and searching again does what it looks like it does. A query widened to
+        // the whole library stays widened.
+        let slug = self.library.sources.get(self.selected).map(|s| s.slug.clone());
+        if let Some(q) = self.query.as_mut()
+            && q.category.is_some()
+        {
+            q.category = slug;
+        }
     }
 
-    /// Fold or unfold the book rows. Folding moves the cursor to the index row,
-    /// so the fold key never leaves the selection on a row it just hid.
-    fn set_collapsed(&mut self, collapse: bool) {
-        if self.collapsed == collapse {
-            return;
-        }
-        // No anchor to preserve: the rows are the index row followed by the books
-        // in a fixed order, so folding lands on the index row and unfolding starts
-        // from it — the only row a folded list has.
-        self.collapsed = collapse;
-        self.selected = 0;
-        self.rebuild_rows();
+    /// Widen or narrow the sidebar. Clamped at draw time against the terminal's
+    /// actual width, so this only has to stop the offset running away.
+    fn nudge_width(&mut self, delta: i16) {
+        self.width_adjust = (self.width_adjust + delta).clamp(-40, 80);
     }
 
     /// Remember a journal-mode failure so the attention pane can show it, and
@@ -435,12 +487,73 @@ impl App {
         };
     }
 
-    fn toggle_collapsed(&mut self) {
-        self.set_collapsed(!self.collapsed);
+    fn selected_source(&self) -> Option<&Source> {
+        self.library.sources.get(self.selected)
     }
 
-    fn selection(&self) -> Option<&Row> {
-        self.rows.get(self.selected)
+    /// Open the search pane on the selected book, or re-focus one already open.
+    ///
+    /// Re-scoping on every open is deliberate: `\u{21b5}` on a book row means
+    /// "search this book", and a pane left pointing at whatever was selected
+    /// three moves ago would silently answer about the wrong one.
+    fn open_query(&mut self) {
+        let Some(slug) = self.selected_source().map(|s| s.slug.clone()) else {
+            self.status = "no books to search".into();
+            return;
+        };
+        match self.query.as_mut() {
+            Some(q) => q.category = Some(slug),
+            None => self.query = Some(Query::new(slug)),
+        }
+        self.focus = Focus::Query;
+    }
+
+    fn on_query_key(&mut self, key: KeyEvent) {
+        // Closing takes the pane with it, so it cannot run under the borrow the
+        // rest of this needs.
+        if key.code == KeyCode::Esc {
+            self.query = None;
+            self.focus = Focus::Tree;
+            return;
+        }
+        let port = self.library.index.port;
+        let selected = self.selected_source().map(|s| s.slug.clone());
+        let Some(q) = self.query.as_mut() else {
+            self.focus = Focus::Tree;
+            return;
+        };
+        match key.code {
+            KeyCode::Enter => {
+                let query = q.input.trim().to_string();
+                if !query.is_empty() {
+                    q.scroll = 0;
+                    q.search = Some(job::Search::run(port, query, q.category.clone()));
+                }
+            }
+            KeyCode::Backspace => {
+                q.input.pop();
+            }
+            // Widen to the whole library and back. The narrow scope is the book
+            // under the cursor, so the toggle has somewhere to return to.
+            KeyCode::Tab => {
+                q.category = match q.category {
+                    Some(_) => None,
+                    None => selected,
+                };
+            }
+            KeyCode::Down => q.scroll = (q.scroll + 1).min(q.scroll_max.get()),
+            KeyCode::Up => q.scroll = q.scroll.saturating_sub(1),
+            KeyCode::Char(c) => q.input.push(c),
+            _ => {}
+        }
+    }
+
+    fn poll_search(&mut self) {
+        if let Some(q) = self.query.as_mut()
+            && let Some(s) = q.search.as_mut()
+        {
+            s.poll();
+        }
     }
 }
 
@@ -708,7 +821,8 @@ impl App {
         // is only spent when the keys genuinely do not fit.
         let footer = pack(self.footer_items(), f.area().width as usize);
         let keys_h = footer.len() as u16;
-        let [main, warn, keys, status] = Layout::vertical([
+        let [header, main, warn, keys, status] = Layout::vertical([
+            Constraint::Length(1),
             Constraint::Min(6),
             Constraint::Length(bottom_h),
             Constraint::Length(keys_h),
@@ -716,17 +830,47 @@ impl App {
         ])
         .areas(f.area());
 
-        let [left, right] =
-            Layout::horizontal([Constraint::Length(34), Constraint::Min(30)]).areas(main);
+        f.render_widget(Paragraph::new(self.header_line()), header);
 
-        // There is one daemon and therefore always a log to show, whichever row
-        // the cursor is on.
-        self.draw_tree(f, left, self.focus == Focus::Tree);
-        let log_h = (right.height * 35 / 100).clamp(3, 12);
-        let [detail, log] =
-            Layout::vertical([Constraint::Min(8), Constraint::Length(log_h)]).areas(right);
-        self.draw_detail(f, detail);
-        self.draw_log(f, log);
+        // Negative spacing: the panes overlap by exactly the one row or column
+        // their borders occupy, so the three frames share their rules instead of
+        // drawing two side by side. `merge_borders` on each block then composes
+        // the crossings into real junctions.
+        let [left, right] = Layout::horizontal([
+            Constraint::Length(self.tree_width(f.area().width)),
+            Constraint::Min(30),
+        ])
+        .spacing(-1)
+        .areas(main);
+
+        // One row more than the borderless version needed: the log now has a
+        // bottom rule of its own as well as the shared top one.
+        let log_h = (right.height * 35 / 100).clamp(4, 13);
+        let [detail, log] = Layout::vertical([Constraint::Min(8), Constraint::Length(log_h)])
+            .spacing(-1)
+            .areas(right);
+
+        // A shared border cell keeps the style of whichever block drew it last,
+        // so the focused pane draws last and keeps its outline whole rather than
+        // having a dim neighbour eat one of its edges.
+        match self.focus {
+            Focus::Tree => {
+                self.draw_middle(f, detail);
+                self.draw_log(f, log);
+                self.draw_tree(f, left);
+            }
+            Focus::Query => {
+                self.draw_tree(f, left);
+                self.draw_log(f, log);
+                self.draw_middle(f, detail);
+            }
+            Focus::Log => {
+                self.draw_tree(f, left);
+                self.draw_middle(f, detail);
+                self.draw_log(f, log);
+            }
+        }
+
         match &self.job {
             Some(j) => self.draw_job(f, warn, j),
             None if bottom_h > 0 => self.draw_attention(f, warn, attention),
@@ -744,53 +888,155 @@ impl App {
         }
     }
 
-    fn draw_tree(&self, f: &mut ratatui::Frame, area: Rect, focused: bool) {
-        let rows: Vec<TableRow> = self.rows.iter().map(|r| self.tree_row(r)).collect();
-        let title = format!(" {} ", tilde(&self.library.root));
+    /// The right column's upper pane: the selected book, or the search that has
+    /// taken its place.
+    ///
+    /// The query pane evicts the detail rather than claiming a slot of its own:
+    /// on a 24-row terminal there is no third pane's worth of height to spend,
+    /// and reading a book's byte size is not what you are doing while searching
+    /// it.
+    fn draw_middle(&self, f: &mut ratatui::Frame, area: Rect) {
+        match self.query.as_ref() {
+            Some(q) => self.draw_query(f, area, q),
+            None => self.draw_detail(f, area),
+        }
+    }
+
+    /// One pane's frame. Every pane uses this, which is what makes the shared
+    /// rules line up: same corner set, same merge strategy, same padding.
+    fn pane_block(&self, title: String, focused: bool) -> Block<'static> {
+        let accent = Style::new().fg(if focused { ACCENT } else { DIM });
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(accent)
+            // Composes crossings into junctions where two frames meet, instead of
+            // the second frame overwriting the first and leaving a doubled rule.
+            //
+            // `Fuzzy`, not `Exact`: these frames are rounded, and Unicode has no
+            // rounded T-junction, so `Exact` finds no composite for `\u{256d}`
+            // over `\u{256e}` and falls straight back to replacing it. `Fuzzy`
+            // takes the nearest match and gives the `\u{252c}` that is wanted.
+            .merge_borders(MergeStrategy::Fuzzy)
+            .padding(Padding::horizontal(1))
+            .title(Span::styled(title, accent))
+    }
+
+    /// The index summary, in one row across the top.
+    ///
+    /// It used to be the first row of the sidebar, which made the sidebar a tree
+    /// of two kinds of thing and cost every book row an indent. Up here it is
+    /// always visible whatever the cursor is on, and the sidebar is a list of
+    /// books.
+    fn header_line(&self) -> Line<'static> {
+        let ix = &self.library.index;
+        let (glyph, colour) = daemon_glyph(&ix.daemon);
+        let state = match self.pending.as_ref() {
+            // The longer label, with its elapsed timer: during a transition it is
+            // the only thing on this line anyone is reading, and it may push the
+            // counts off a narrow terminal for the seconds it lasts.
+            Some(p) => Span::styled(pending_label(p), Style::new().fg(ACCENT)),
+            None => Span::styled(
+                match ix.daemon {
+                    DaemonState::Running { pid } => format!("up (pid {pid})"),
+                    DaemonState::Stale { pid } => format!("stale pidfile ({pid})"),
+                    DaemonState::Stopped => "stopped".into(),
+                },
+                Style::new().fg(colour),
+            ),
+        };
+
+        // BM25 is reported nowhere else, and when it is wrong only keyword
+        // ranking breaks — so it earns a slot on a line that is always on screen.
+        let health = ix.bm25_health();
+        let bm25 = match (ix.bm25, health) {
+            (Some(n), _) if !ix.bm25_current => Span::styled(
+                format!("bm25 {n} (previous run)"),
+                Style::new().fg(DIM),
+            ),
+            (Some(n), Bm25Health::Ok) => {
+                Span::styled(format!("bm25 {n} ok"), Style::new().fg(Color::Green))
+            }
+            (Some(n), Bm25Health::Duplicated(k)) => Span::styled(
+                format!("bm25 {n} populated {k}x"),
+                Style::new().fg(Color::Red),
+            ),
+            (Some(n), _) => Span::styled(
+                format!("bm25 {n} {}", health_label(health)),
+                Style::new().fg(Color::Yellow),
+            ),
+            (None, _) => Span::styled("bm25 unknown", Style::new().fg(DIM)),
+        };
+
+        let dim = Style::new().fg(DIM);
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(glyph, Style::new().fg(colour)),
+            Span::styled(format!(" :{}  ", ix.port), dim),
+            state,
+            Span::styled("   ", dim),
+            match ix.chunks {
+                Some(n) => Span::styled(format!("{n} chunks"), dim),
+                None => Span::styled("never indexed", Style::new().fg(Color::Yellow)),
+            },
+            Span::styled("   ", dim),
+            bm25,
+            Span::styled(format!("   {}", human_bytes(ix.index_bytes)), dim),
+        ])
+    }
+
+    /// How wide the sidebar has to be to hold its longest slug, within reason.
+    ///
+    /// Measured rather than fixed: the old 34 columns truncated the longest slug
+    /// here (`a-philosophy-of-software-design`, 31 wide) and squeezed the file
+    /// count down to `15 f`. The resize keys move this, they do not replace it.
+    fn tree_width(&self, total: u16) -> u16 {
+        // border 2, padding 2, cursor bar 1, column gap 1, and the meta column.
+        const CHROME: u16 = 6 + META_W;
+        let longest = self
+            .library
+            .sources
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.slug.as_str()) as u16)
+            .max()
+            .unwrap_or(0);
+        let want = i32::from(longest + CHROME) + i32::from(self.width_adjust);
+        // Never past half the screen: the detail pane and the log live in what is
+        // left, and a book with a pathological slug must not swallow them.
+        let ceiling = i32::from((total / 2).max(MIN_TREE_W));
+        want.clamp(i32::from(MIN_TREE_W), ceiling) as u16
+    }
+
+    fn draw_tree(&self, f: &mut ratatui::Frame, area: Rect) {
+        let rows: Vec<TableRow> = self.library.sources.iter().map(|s| self.tree_row(s)).collect();
         // Constraint layout rather than hand-computed offsets: the name column
         // absorbs the pane's width, and truncation is the table's problem.
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Fill(1),
-                Constraint::Length(7),
-            ],
-        )
-        // The marker and the state glyph read as one unit; only the name is set
-        // apart from them.
-        .column_spacing(0)
-            .block(
-                Block::bordered()
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::new().fg(if focused { ACCENT } else { DIM }))
-                    .padding(Padding::horizontal(1))
-                    .title(title),
-            )
-        // A tint plus an accent bar, rather than reverse video: the cursor has
-        // to be findable at a glance without inverting a whole row.
-        .row_highlight_style(Style::new().bg(SEL_BG).add_modifier(Modifier::BOLD))
-        .highlight_symbol(Span::styled("\u{258e}", Style::new().fg(ACCENT)))
-        // Reserve the bar's column on every row, so rows do not shift sideways
-        // as the selection moves over them.
-        .highlight_spacing(HighlightSpacing::Always);
+        let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(META_W)])
+            .block(self.pane_block(
+                format!(" {} ", tilde(&self.library.root)),
+                self.focus == Focus::Tree,
+            ))
+            // A tint plus an accent bar, rather than reverse video: the cursor has
+            // to be findable at a glance without inverting a whole row.
+            .row_highlight_style(Style::new().bg(SEL_BG).add_modifier(Modifier::BOLD))
+            .highlight_symbol(Span::styled("\u{258e}", Style::new().fg(ACCENT)))
+            // Reserve the bar's column on every row, so rows do not shift sideways
+            // as the selection moves over them.
+            .highlight_spacing(HighlightSpacing::Always);
 
         let mut state = TableState::default().with_selected(Some(self.selected));
         f.render_stateful_widget(table, area, &mut state);
 
         // Without this the list scrolls silently: on a short terminal the tree
         // runs out of rows with nothing to say that it has.
+        //
+        // On the left edge, not the right: the right one is shared with the detail
+        // pane now, and a thumb drawn into it would punch a hole in that pane's
+        // border for as many rows as the thumb is long.
         let visible = area.height.saturating_sub(2) as usize;
-        if self.rows.len() > visible {
-            let mut sb = ScrollbarState::new(self.rows.len()).position(self.selected);
+        if self.library.sources.len() > visible {
+            let mut sb = ScrollbarState::new(self.library.sources.len()).position(self.selected);
             f.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .thumb_style(Style::new().fg(DIM))
-                    .track_symbol(None)
-                    .begin_symbol(None)
-                    .end_symbol(None),
-                // The border's own column, between its corners.
+                scrollbar(ScrollbarOrientation::VerticalLeft),
                 area.inner(Margin {
                     vertical: 1,
                     horizontal: 0,
@@ -800,52 +1046,23 @@ impl App {
         }
     }
 
-    /// One table row: state glyph, name, right-aligned meta.
-    fn tree_row(&self, row: &Row) -> TableRow<'static> {
-        match row {
-            Row::Index => {
-                let ix = &self.library.index;
-                let (glyph, colour) = daemon_glyph(&ix.daemon);
-                let marker = match (self.library.sources.is_empty(), self.collapsed) {
-                    (true, _) => " ",
-                    (false, true) => "\u{25b8}",
-                    (false, false) => "\u{25be}",
-                };
-                TableRow::new([
-                    Cell::from(Span::styled(marker, Style::new().fg(DIM))),
-                    Cell::from(Span::styled(glyph, Style::new().fg(colour))),
-                    Cell::from(Span::styled(
-                        " index",
-                        Style::new().add_modifier(Modifier::BOLD),
-                    )),
-                    Cell::from(
-                        Line::styled(format!(":{}", ix.port), Style::new().fg(DIM))
-                            .right_aligned(),
-                    ),
-                ])
-            }
-            Row::Book(i) => {
-                let s = &self.library.sources[*i];
-                // A book with no category is indexed but unreachable by name,
-                // which is the one thing that can still be wrong with one.
-                let addressable = self.library.index.addresses(&s.slug);
-                let meta = if addressable {
-                    Line::styled(format!("{} f", s.files), Style::new().fg(DIM))
-                } else {
-                    Line::styled("general", Style::new().fg(Color::Red))
-                };
-                TableRow::new([
-                    Cell::from(""),
-                    Cell::from(""),
-                    Cell::from(format!("   {}", s.slug)),
-                    Cell::from(meta.right_aligned()),
-                ])
-            }
-        }
+    /// One table row: the slug, and its file count right-aligned.
+    fn tree_row(&self, s: &Source) -> TableRow<'static> {
+        // A book with no category is indexed but unreachable by name, which is
+        // the one thing that can still be wrong with one.
+        let meta = if self.library.index.addresses(&s.slug) {
+            Line::styled(format!("{} files", s.files), Style::new().fg(DIM))
+        } else {
+            Line::styled("general", Style::new().fg(Color::Red))
+        };
+        TableRow::new([
+            Cell::from(s.slug.clone()),
+            Cell::from(meta.right_aligned()),
+        ])
     }
 
     fn draw_log(&self, f: &mut ratatui::Frame, area: Rect) {
-        let visible = area.height.saturating_sub(1) as usize;
+        let visible = area.height.saturating_sub(2) as usize;
         let end = self.log.len().saturating_sub(self.log_scroll);
         let start = end.saturating_sub(visible);
 
@@ -858,137 +1075,137 @@ impl App {
                 .collect()
         };
 
-        // A top rule and nothing else. A full border here would sit against the
-        // tree's right edge and draw the doubled rule the detail pane was made
-        // borderless to avoid.
-        let focused = self.focus == Focus::Log;
-        let accent = Style::new().fg(if focused { ACCENT } else { DIM });
         let title = if self.log_scroll > 0 {
             format!(" daemon.log  -{} ", self.log_scroll)
         } else {
             " daemon.log ".to_string()
         };
         f.render_widget(
-            Paragraph::new(Text::from(lines)).block(
-                Block::new()
-                    .borders(Borders::TOP)
-                    .border_style(accent)
-                    // With no border to colour, the title carries the focus.
-                    .title(Span::styled(title, accent))
-                    .padding(Padding::new(2, 1, 0, 0)),
-            ),
+            Paragraph::new(Text::from(lines))
+                .block(self.pane_block(title, self.focus == Focus::Log)),
             area,
         );
+
+        // The pane that actually scrolls. It carried only a `-12` in its title
+        // while the tree — which rarely overflows — had the bar.
+        if self.log.len() > visible {
+            let mut sb = ScrollbarState::new(self.log.len())
+                .position(self.log.len().saturating_sub(1 + self.log_scroll));
+            f.render_stateful_widget(
+                scrollbar(ScrollbarOrientation::VerticalRight),
+                area.inner(Margin {
+                    vertical: 1,
+                    horizontal: 0,
+                }),
+                &mut sb,
+            );
+        }
+    }
+
+    fn draw_query(&self, f: &mut ratatui::Frame, area: Rect, q: &Query) {
+        let dim = Style::new().fg(DIM);
+        let focused = self.focus == Focus::Query;
+        let scope = q.category.clone().unwrap_or_else(|| "every book".into());
+
+        let block = self.pane_block(format!(" search \u{b7} {scope} "), focused);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        // The prompt is pinned above the results rather than scrolling with them.
+        // It keeps the question readable while you page through what it found,
+        // and it guarantees the cursor below always has a cell to sit in.
+        let [head, results] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
+
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("> ", Style::new().fg(ACCENT)),
+                Span::raw(q.input.clone()),
+            ])),
+            head,
+        );
+        if focused {
+            // The real terminal cursor, not a block glyph standing in for one: it
+            // blinks, and it takes whatever shape the user's terminal is set to.
+            // By display width, so a pasted em dash does not push it off by one.
+            f.set_cursor_position((
+                head.x + 2 + UnicodeWidthStr::width(q.input.as_str()) as u16,
+                head.y,
+            ));
+        }
+
+        let mut body = Vec::new();
+        match q.search.as_ref() {
+            None => body.push(Line::styled("type a question, then \u{21b5}", dim)),
+            Some(s) => match s.outcome.as_ref() {
+                None => body.push(Line::styled(
+                    format!("searching \u{2026} ({}s)", s.elapsed().as_secs()),
+                    Style::new().fg(ACCENT),
+                )),
+                Some(Err(e)) => body.push(Line::styled(e.clone(), Style::new().fg(Color::Red))),
+                Some(Ok(hits)) if hits.is_empty() => body.push(Line::styled(
+                    format!("nothing matched \u{201c}{}\u{201d}", s.query),
+                    dim,
+                )),
+                Some(Ok(hits)) => {
+                    for (i, h) in hits.iter().enumerate() {
+                        body.push(Line::from(vec![
+                            Span::styled(format!("{:>2}  ", i + 1), dim),
+                            Span::styled(format!("{:.2}  ", h.score), Style::new().fg(ACCENT)),
+                            Span::styled(h.filename.clone(), dim),
+                        ]));
+                        // The heading carries the page number the daemon already
+                        // put on the chunk, which is the whole point of citing a
+                        // hit rather than merely showing it.
+                        body.push(Line::styled(
+                            format!("    {}", h.heading),
+                            Style::new().add_modifier(Modifier::BOLD),
+                        ));
+                        // Wrapped by hand rather than by `Paragraph`, whose
+                        // wrapping starts every continuation line at column zero
+                        // and so throws the hits' indent away.
+                        body.extend(wrapped(&h.snippet, inner.width as usize, 4));
+                        body.push(Line::raw(""));
+                    }
+                }
+            },
+        }
+
+        q.scroll_max
+            .set(body.len().saturating_sub(results.height as usize));
+        let scroll = q.scroll.min(q.scroll_max.get());
+        f.render_widget(
+            Paragraph::new(Text::from(body)).scroll((scroll as u16, 0)),
+            results,
+        );
+
+        if q.scroll_max.get() > 0 {
+            let mut sb = ScrollbarState::new(q.scroll_max.get()).position(scroll);
+            f.render_stateful_widget(
+                scrollbar(ScrollbarOrientation::VerticalRight),
+                // The pane's own right border column, between its corners.
+                Rect {
+                    x: area.x + area.width.saturating_sub(1),
+                    y: results.y,
+                    width: 1,
+                    height: results.height,
+                },
+                &mut sb,
+            );
+        }
     }
 
     fn draw_detail(&self, f: &mut ratatui::Frame, area: Rect) {
-        let lines = match self.selection() {
-            Some(Row::Book(i)) => self.source_detail(&self.library.sources[*i]),
-            _ => self.index_detail(),
+        // The book's name is the pane's title now. It used to be the first body
+        // line because the pane had no frame to put it on.
+        let (title, lines) = match self.selected_source() {
+            Some(s) => (format!(" book \u{b7} {} ", s.slug), self.source_detail(s)),
+            None => (format!(" {} ", tilde(&self.library.root)), empty_detail()),
         };
-        // No border here. The tree's right edge already separates the two, and a
-        // second one beside it draws a doubled rule that ratatui cannot join into
-        // a T-junction. Padding does the same work and costs no rows.
-        let (label, name) = match self.selection() {
-            Some(Row::Book(i)) => ("BOOK", self.library.sources[*i].slug.clone()),
-            _ => ("INDEX", tilde(&self.library.root)),
-        };
-
-        let mut body = vec![
-            Line::from(vec![
-                Span::styled(format!("{label}  "), Style::new().fg(DIM)),
-                Span::styled(name, Style::new().add_modifier(Modifier::BOLD)),
-            ]),
-            Line::raw(""),
-        ];
-        body.extend(lines);
-
         f.render_widget(
-            // Top padding of 1 lines the first field up with the bordered tree's
-            // first row.
-            Paragraph::new(Text::from(body)).block(Block::new().padding(Padding::new(2, 1, 1, 0))),
+            Paragraph::new(Text::from(lines)).block(self.pane_block(title, false)),
             area,
         );
-    }
-
-    fn index_detail(&self) -> Vec<Line<'static>> {
-        let ix = &self.library.index;
-        let (glyph, colour) = daemon_glyph(&ix.daemon);
-        let daemon = match ix.daemon {
-            DaemonState::Running { pid } => format!("{glyph} running (pid {pid})"),
-            DaemonState::Stale { pid } => format!("{glyph} stale pidfile ({pid})"),
-            DaemonState::Stopped => format!("{glyph} stopped"),
-        };
-
-        let mut out = vec![field("daemon", Span::styled(daemon, Style::new().fg(colour)))];
-        if let Some(p) = self.pending.as_ref() {
-            out.push(Line::from(vec![
-                Span::raw("            "),
-                Span::styled(pending_label(p), Style::new().fg(ACCENT)),
-            ]));
-        }
-        out.extend([
-            field("port", Span::raw(ix.port.to_string())),
-            field(
-                "chunks",
-                match ix.chunks {
-                    Some(n) => Span::raw(n.to_string()),
-                    None => Span::styled("never indexed", Style::new().fg(Color::Yellow)),
-                },
-            ),
-        ]);
-
-        // The reason this tool exists: BM25 is reported nowhere else, and when it
-        // is wrong only keyword ranking breaks, so nothing else looks amiss.
-        let health = ix.bm25_health();
-        let bm25 = match (ix.bm25, health) {
-            (Some(n), _) if !ix.bm25_current => Span::styled(
-                format!("{n}   from a previous run — no query served yet"),
-                Style::new().fg(DIM),
-            ),
-            (Some(n), Bm25Health::Ok) => Span::styled(
-                format!("{n}   one entry per chunk"),
-                Style::new().fg(Color::Green),
-            ),
-            (Some(n), Bm25Health::Duplicated(k)) => Span::styled(
-                format!("{n}   populated {k}x — restart the daemon"),
-                Style::new().fg(Color::Red),
-            ),
-            (Some(n), _) => Span::styled(
-                format!("{n}   {}", health_label(health)),
-                Style::new().fg(Color::Yellow),
-            ),
-            (None, _) => Span::styled("not reported yet", Style::new().fg(DIM)),
-        };
-        out.push(field("bm25", bm25));
-        out.push(field("index", Span::raw(human_bytes(ix.index_bytes))));
-
-        out.push(Line::raw(""));
-        out.push(Line::styled(
-            "books",
-            Style::new().add_modifier(Modifier::BOLD),
-        ));
-        if self.library.sources.is_empty() {
-            out.push(Line::styled(
-                "  (none converted yet — books add <book.pdf>)",
-                Style::new().fg(DIM),
-            ));
-        }
-        for s in &self.library.sources {
-            let meta = if ix.addresses(&s.slug) {
-                Span::styled(
-                    format!("{:>4} files  {:>6}", s.files, human_bytes(s.bytes)),
-                    Style::new().fg(DIM),
-                )
-            } else {
-                Span::styled("no category — searchable only unscoped", Style::new().fg(Color::Red))
-            };
-            out.push(Line::from(vec![
-                Span::raw(format!("  {}", pad(&s.slug, 26))),
-                meta,
-            ]));
-        }
-        out
     }
 
     fn source_detail(&self, s: &Source) -> Vec<Line<'static>> {
@@ -1093,74 +1310,87 @@ impl App {
     }
 
     fn draw_job(&self, f: &mut ratatui::Frame, area: Rect, j: &job::Job) {
-        let p = &j.progress;
-        let title = format!(" {} ", j.kind.label());
-
-        let (border, lines) = match j.outcome.as_ref() {
+        let (border, done) = match j.outcome.as_ref() {
             Some(Ok(summary)) => (
                 Color::Green,
-                vec![
-                    Line::styled(format!(" {summary}"), Style::new().fg(Color::Green)),
+                Some(vec![
+                    Line::styled(summary.clone(), Style::new().fg(Color::Green)),
                     Line::styled(
-                        format!(" took {}   any key to dismiss", dur(j.elapsed().as_secs())),
+                        format!("took {}   any key to dismiss", dur(j.elapsed().as_secs())),
                         Style::new().fg(DIM),
                     ),
-                ],
+                ]),
             ),
             Some(Err(e)) => (
                 Color::Red,
-                vec![
-                    Line::styled(format!(" {e}"), Style::new().fg(Color::Red)),
-                    Line::styled(" any key to dismiss", Style::new().fg(DIM)),
-                ],
+                Some(vec![
+                    Line::styled(e.clone(), Style::new().fg(Color::Red)),
+                    Line::styled("any key to dismiss", Style::new().fg(DIM)),
+                ]),
             ),
-            None => {
-                let width = area.width.saturating_sub(4).min(30).max(8) as usize;
-                let mut first = vec![
-                    Span::styled(format!(" {} ", bar(p.percent, width)), Style::new().fg(ACCENT)),
-                    Span::raw(match p.percent {
-                        Some(pc) => format!("{pc:>3}%  "),
-                        None => "      ".into(),
-                    }),
-                ];
-                if let Some((done, total)) = p.files.filter(|(_, t)| *t > 0) {
-                    first.push(Span::raw(format!("{done}/{total} files  ")));
-                }
-                first.push(Span::styled(
-                    dur(j.elapsed().as_secs()),
-                    Style::new().fg(DIM),
-                ));
-
-                let mut second = vec![Span::styled(
-                    format!(" {}", p.phase),
-                    Style::new().fg(DIM),
-                )];
-                if let Some((done, total)) = p.chunks.filter(|(_, t)| *t > 0) {
-                    second.push(Span::raw(format!("   chunks {done}/{total}")));
-                }
-                if let Some(eta) = p.eta_seconds {
-                    second.push(Span::raw(format!("   eta {}", dur(eta))));
-                }
-                if p.errors > 0 {
-                    second.push(Span::styled(
-                        format!("   {} errors", p.errors),
-                        Style::new().fg(Color::Red),
-                    ));
-                }
-                (ACCENT, vec![Line::from(first), Line::from(second)])
-            }
+            None => (ACCENT, None),
         };
 
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
+            .title(format!(" {} ", j.kind.label()))
+            .border_style(Style::new().fg(border));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        if let Some(lines) = done {
+            f.render_widget(Paragraph::new(Text::from(lines)), inner);
+            return;
+        }
+
+        let p = &j.progress;
+        let [top, bottom] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        let [meter, rest] = Layout::horizontal([
+            Constraint::Length(inner.width.saturating_sub(4).clamp(8, 30)),
+            Constraint::Min(0),
+        ])
+        .spacing(2)
+        .areas(top);
+
         f.render_widget(
-            Paragraph::new(Text::from(lines)).block(
-                Block::bordered()
-                    .border_type(BorderType::Rounded)
-                    .padding(Padding::horizontal(1))
-                    .title(title)
-                    .border_style(Style::new().fg(border)),
-            ),
-            area,
+            // A real gauge rather than a string of full and empty blocks: it fills
+            // in eighths, so 37% of 20 columns lands mid-cell instead of rounding
+            // to a whole one. An unknown percentage draws an empty trough with no
+            // label — the server reports none until it has counted the files.
+            Gauge::default()
+                .ratio(p.percent.map_or(0.0, |pc| f64::from(pc) / 100.0))
+                .use_unicode(true)
+                .gauge_style(Style::new().fg(ACCENT).bg(SEL_BG))
+                .label(p.percent.map_or(String::new(), |pc| format!("{pc}%"))),
+            meter,
         );
+
+        let mut first = Vec::new();
+        if let Some((done, total)) = p.files.filter(|(_, t)| *t > 0) {
+            first.push(Span::raw(format!("{done}/{total} files   ")));
+        }
+        first.push(Span::styled(
+            dur(j.elapsed().as_secs()),
+            Style::new().fg(DIM),
+        ));
+        f.render_widget(Paragraph::new(Line::from(first)), rest);
+
+        let mut second = vec![Span::styled(p.phase.clone(), Style::new().fg(DIM))];
+        if let Some((done, total)) = p.chunks.filter(|(_, t)| *t > 0) {
+            second.push(Span::raw(format!("   chunks {done}/{total}")));
+        }
+        if let Some(eta) = p.eta_seconds {
+            second.push(Span::raw(format!("   eta {}", dur(eta))));
+        }
+        if p.errors > 0 {
+            second.push(Span::styled(
+                format!("   {} errors", p.errors),
+                Style::new().fg(Color::Red),
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(second)), bottom);
     }
 
     /// The footer as whole key-plus-label units, so wrapping can never split
@@ -1169,6 +1399,16 @@ impl App {
         // Grey out what the daemon's state does not allow, rather than hiding
         // it: a key that appears and disappears is harder to learn than one that
         // dims.
+        // While typing, every key on the main footer is a letter. Showing them
+        // would be showing binds that do not exist right now.
+        if self.focus == Focus::Query {
+            return vec![
+                action("\u{21b5}", "search", true),
+                action("tab", "scope", true),
+                action("\u{2191}\u{2193}", "scroll", true),
+                action("esc", "close", true),
+            ];
+        }
         let ix = &self.library.index;
         let busy = self.pending.is_some();
         let up = matches!(ix.daemon, DaemonState::Running { .. });
@@ -1181,7 +1421,8 @@ impl App {
             action("R", "restart", !busy),
             action("i", "reindex", idle && !busy && up),
             action("F", "rebuild", idle && !busy && up),
-            action("\u{21b5}", "fold", !self.library.sources.is_empty()),
+            action("\u{21b5}", "search", !self.library.sources.is_empty()),
+            action("\u{2190}\u{2192}", "width", true),
             action("tab", "log", true),
             action("r", "refresh", true),
             action("q", "quit", true),
@@ -1191,6 +1432,46 @@ impl App {
 
 // ------------------------------------------------------------------ helpers
 
+/// Break `text` to `width` columns, indenting every line including the first.
+///
+/// By display width rather than character count, for the same reason `pad` is: a
+/// book's prose is full of typographic quotes and em dashes, and one wide glyph
+/// would push every following line over the edge.
+fn wrapped(text: &str, width: usize, indent: usize) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(indent).max(1);
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+
+    for word in text.split_whitespace() {
+        let w = UnicodeWidthStr::width(word);
+        if used > 0 && used + 1 + w > room {
+            out.push(Line::raw(format!("{}{line}", " ".repeat(indent))));
+            line.clear();
+            used = 0;
+        }
+        if used > 0 {
+            line.push(' ');
+            used += 1;
+        }
+        line.push_str(word);
+        used += w;
+    }
+    if !line.is_empty() {
+        out.push(Line::raw(format!("{}{line}", " ".repeat(indent))));
+    }
+    out
+}
+
+/// What the detail pane says with no book selected, which can only mean there
+/// are none. Everything the old index pane showed now lives in the header.
+fn empty_detail() -> Vec<Line<'static>> {
+    vec![Line::styled(
+        "no books converted yet — books add <book.pdf>",
+        Style::new().fg(DIM),
+    )]
+}
+
 fn field(label: &str, value: Span<'static>) -> Line<'static> {
     Line::from(vec![
         Span::styled(pad(label, 10), Style::new().fg(DIM)),
@@ -1198,11 +1479,19 @@ fn field(label: &str, value: Span<'static>) -> Line<'static> {
     ])
 }
 
-/// A progress bar. An unknown percentage renders as an empty trough rather than
-/// a guess — the server reports none until it has counted the files.
-fn bar(percent: Option<u8>, width: usize) -> String {
-    let filled = percent.map_or(0, |p| (p as usize * width).div_ceil(100).min(width));
-    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+/// The one scrollbar shape: a thumb and nothing else.
+///
+/// Every bar here rides in a pane's border column, so a track symbol or an end
+/// cap would be drawn over the rule it sits in.
+fn scrollbar(orientation: ScrollbarOrientation) -> Scrollbar<'static> {
+    Scrollbar::new(orientation)
+        // A heavier segment of the rule the bar rides in, rather than the default
+        // solid block: `\u{2588}` reads as a hole punched through the frame.
+        .thumb_symbol("\u{2503}")
+        .thumb_style(Style::new().fg(DIM))
+        .track_symbol(None)
+        .begin_symbol(None)
+        .end_symbol(None)
 }
 
 fn dur(secs: u64) -> String {

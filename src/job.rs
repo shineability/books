@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 /// slow enough that polling costs nothing next to the work being polled.
 const POLL: Duration = Duration::from_millis(1500);
 
+/// Passages asked for per query. The server treats this as a floor rather than a
+/// cap — it expands context and has answered 5 for a requested 2 — so it sets
+/// roughly how much comes back, not exactly.
+const SEARCH_LIMIT: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// Detect changed files and rebuild BM25.
@@ -329,6 +334,116 @@ impl WatcherCursor {
             }
             thread::sleep(POLL);
         }
+    }
+}
+
+// --------------------------------------------------------------------- search
+
+/// One passage the daemon matched.
+///
+/// The heading is not derived here — knowledge-rag prefixes every chunk with the
+/// section it came from (`## 7.1 NES sprites (p. 133)`), which is the citation
+/// and the page in one string. Splitting the first line off is all the parsing a
+/// hit needs.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub heading: String,
+    pub snippet: String,
+    pub filename: String,
+    pub score: f64,
+}
+
+/// A search in flight, run off the draw loop.
+///
+/// The same thread-and-channel shape as `Job`, and for the same reason: the MCP
+/// client's read timeout is 120 seconds, so a daemon that has wedged would
+/// otherwise freeze the screen rather than the query.
+pub struct Search {
+    pub query: String,
+    pub started: Instant,
+    /// `None` while running.
+    pub outcome: Option<Result<Vec<Hit>, String>>,
+    rx: Receiver<Result<Vec<Hit>, String>>,
+}
+
+impl Search {
+    pub fn run(port: u16, query: String, category: Option<String>) -> Self {
+        let (tx, rx) = channel();
+        let q = query.clone();
+        let cat = category;
+        thread::spawn(move || {
+            let _ = tx.send(search_blocking(port, &q, cat.as_deref()).map_err(|e| format!("{e:#}")));
+        });
+        Self {
+            query,
+            started: Instant::now(),
+            outcome: None,
+            rx,
+        }
+    }
+
+    /// Drain the worker. Never blocks.
+    pub fn poll(&mut self) {
+        match self.rx.try_recv() {
+            Ok(r) => self.outcome = Some(r),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                if self.outcome.is_none() {
+                    self.outcome = Some(Err("the worker stopped without reporting".into()));
+                }
+            }
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+fn search_blocking(port: u16, query: &str, category: Option<&str>) -> Result<Vec<Hit>> {
+    let client = Client::connect(port)?;
+    let mut args = json!({ "query": query, "limit": SEARCH_LIMIT });
+    // Omitted rather than sent as null: the server rejects an unknown category
+    // outright, and `None` here means "every book", not "a book called none".
+    if let Some(c) = category {
+        args["category"] = json!(c);
+    }
+    let answer = client.call("search_knowledge", args)?;
+
+    if answer.get("status").and_then(Value::as_str) == Some("error") {
+        bail!(
+            "{}",
+            answer
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the daemon refused the query")
+        );
+    }
+    Ok(answer
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|rs| rs.iter().map(hit).collect())
+        .unwrap_or_default())
+}
+
+fn hit(r: &Value) -> Hit {
+    let content = r.get("content").and_then(Value::as_str).unwrap_or_default();
+    let (first, rest) = content.split_once('\n').unwrap_or((content, ""));
+    Hit {
+        heading: first.trim_start_matches('#').trim().to_string(),
+        // The chunk's own newlines are wrapping from the page it was lifted off,
+        // not structure; collapsing them lets the pane wrap to its own width.
+        snippet: rest.split_whitespace().collect::<Vec<_>>().join(" "),
+        filename: r
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string(),
+        score: r.get("score").and_then(Value::as_f64).unwrap_or(0.0),
     }
 }
 

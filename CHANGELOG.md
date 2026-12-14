@@ -7,7 +7,67 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- **The three panes share their border rules.** `Block::merge_borders` arrived in
+  ratatui 0.30 and composes crossing box-drawing characters into junctions, so the
+  panes now overlap by exactly the row or column their borders occupy
+  (`Layout::spacing(-1)`) and meet at `┬ ├ ┤ ┴`. The detail and log panes had no
+  frame at all because of a limitation that no longer exists — a comment in
+  `draw_detail` claimed ratatui "cannot join into a T-junction", which was true of
+  0.29 and is not of 0.30. `Fuzzy`, not `Exact`: these frames are rounded and
+  Unicode has no rounded T-junction, so `Exact` finds no composite and falls
+  straight back to overwriting. The focused pane is drawn last, since a shared
+  cell keeps the style of whichever block drew it, and a dim neighbour would
+  otherwise eat one edge of the pane that has focus.
+- **A real terminal cursor in the query prompt** via `Frame::set_cursor_position`,
+  replacing a `█` glyph standing in for one. It blinks and takes whatever shape
+  the user's terminal is set to. The prompt is now pinned above the results rather
+  than scrolling with them, which keeps the question readable while paging through
+  what it found — and guarantees the cursor always has a cell to sit in.
+- **A scrollbar on the log**, which is the pane that actually scrolls; it carried
+  only a `-12` in its title while the tree, which rarely overflows, had the bar.
+  The query results got one too. The tree's moved to its left edge: its right edge
+  is shared with the detail pane now, and a thumb drawn into it would punch a hole
+  in that pane's border for as many rows as the thumb is long. Every bar rides in
+  a border column, so the thumb is `┃` — a heavier segment of the rule — rather
+  than the default solid block.
+
+- **A query pane.** `↵` on a book opens a search prompt in the right column;
+  results come back as heading, page and snippet, scoped to that book by the
+  daemon's own `category` filter. `tab` widens the scope to the whole library and
+  back, `esc` closes. It runs on a worker thread over the existing MCP client,
+  the same shape `Job` already used, because the client's read timeout is 120
+  seconds and a wedged daemon must freeze the query rather than the screen.
+  Checking whether a book actually answers a question previously meant leaving
+  the app and hand-rolling the three-request `streamable-http` handshake against
+  `:8801`. It is also the only way to *see* a duplicated BM25: the header prints
+  a number, but wrong keyword ranks are what the number means.
+
 ### Changed
+
+- **The reindex progress bar is a `Gauge`.** The hand-rolled `fn bar()` filled
+  whole cells only; the widget fills in eighths, so 37% of 20 columns lands
+  mid-cell instead of rounding. Its label carries the percentage, and the file
+  count and elapsed time moved beside it.
+- **The pane titles carry what the first body line used to.** A book's slug is the
+  detail pane's title (`book · nes-book`) and the scope is the query pane's
+  (`search · nes-book`), which each buys back two rows of content.
+
+- **The sidebar lists books and nothing else.** The index row, the fold markers
+  and the collapse keys are gone, and with them the `Row` enum and the derived
+  `rows` vector — the selection now indexes `sources` directly, re-anchored by
+  slug across a refresh so a conversion finishing mid-scan cannot slide the
+  cursor onto a different book. Folding existed because 34 fixed columns could
+  not hold a list worth reading; the fix was the width, not a way to hide it.
+- **The daemon state, port, chunk count, BM25 health and index size moved to a
+  header bar** across the top. They were the first row of the sidebar, which made
+  it a tree of two unlike things and cost every book row an indent. Up there they
+  stay visible whatever the cursor is on.
+- **The sidebar is measured, not fixed:** its longest slug plus chrome, clamped
+  to at most half the terminal, with `←`/`→` to nudge it. At 34 columns the longest
+  slug in the library (`a-philosophy-of-software-design`, 31 wide) was truncated
+  and the file count was squeezed to `15 f`; it now reads `15 files`.
 
 - **The corpus layer is gone.** `~/books` is itself the one search engine:
   `documents_dir` points straight at `sources/`, so converting a book into
