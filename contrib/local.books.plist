@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Keepalive for the books daemon. setup.sh fills in the __PLACEHOLDERS__ with
+  absolute paths (launchd expands neither ~ nor $HOME) and installs the result as
+  ~/Library/LaunchAgents/local.books.plist.
+
+  At login and every 60 seconds: if the daemon does not answer /health, restart it.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.books</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>curl -sf --max-time 5 http://127.0.0.1:__PORT__/health &gt;/dev/null || exec __BOOKS_BIN__ restart</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BOOKS_ROOT</key>
+    <string>__BOOKS_ROOT__</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>60</integer>
+
+  <key>StandardOutPath</key>
+  <string>__BOOKS_ROOT__/keepalive.log</string>
+  <key>StandardErrorPath</key>
+  <string>__BOOKS_ROOT__/keepalive.log</string>
+</dict>
+</plist>

@@ -50,6 +50,34 @@ Two directories, similarly named, doing different jobs:
 Override the data root with `BOOKS_ROOT` (useful for trying something without
 touching the real thing).
 
+## Quick start
+
+On a Mac with [Homebrew](https://brew.sh) and [Rust](https://rustup.rs):
+
+```bash
+brew install poppler python@3.12
+git clone <this repo> ~/Sites/books
+cd ~/Sites/books
+./setup.sh
+```
+
+`setup.sh` creates `~/books`, installs the search engine into a venv there and
+applies its one-line fix (see [the journal mode](#reindexing-one-book)). It runs
+`cargo install` and installs a keepalive that starts the daemon and restarts it if
+it stops answering. It is safe to run again. `./setup.sh --help` lists the
+switches that skip the binary or the keepalive.
+
+Then add a book and tell Claude Code where to find it:
+
+```bash
+books add ~/path/to/book.pdf
+claude mcp add --transport http --scope user knowledge-rag http://127.0.0.1:8801/mcp
+```
+
+`~/books/config.yaml` is written from [`config.example.yaml`](config.example.yaml)
+the first time `books` finds none. Bring your own PDFs: the knowledge base holds
+converted copies of them, so it stays on your machine.
+
 ## Requirements
 
 | | |
@@ -63,7 +91,9 @@ The converter has no Python dependencies on purpose. It reads poppler's XML and
 measures the page itself, so there is no model to download and no virtualenv to
 keep alive.
 
-## Install
+## Install by hand
+
+What `setup.sh` does, step by step.
 
 ```bash
 git clone <this repo> ~/Sites/books
@@ -95,6 +125,20 @@ and it needs its own interpreter:
 python3.12 -m venv ~/books/engine
 ~/books/engine/bin/pip install knowledge-rag==4.8.5
 ```
+
+Then apply the one-line fix in the installed engine. In
+`~/books/engine/lib/python3.12/site-packages/mcp_server/server.py`, inside
+`_enable_wal_mode`:
+
+```diff
+-        conn.execute("PRAGMA journal_mode=WAL;")
++        conn.execute("PRAGMA journal_mode=DELETE;")
+```
+
+Without it a reindex fails with `(code: 522) disk I/O error`.
+[Reindexing one book](#reindexing-one-book) explains why. `pip install -U knowledge-rag`
+undoes it, and so does any reinstall. Run `./setup.sh --no-install
+--no-keepalive` afterwards to put it back.
 
 `books` records that path in `~/books/books-env` and reads it on every start, so
 the venv can live anywhere. It cannot be *moved* once created, though — a venv
@@ -233,6 +277,29 @@ To see what would be measured without writing anything:
 ```bash
 python3 ~/Sites/books/bind/inspect_pdf.py somebook.pdf
 ```
+
+## Use it from Claude Code
+
+The daemon is an MCP server over HTTP. Register it once, for every project:
+
+```bash
+claude mcp add --transport http --scope user knowledge-rag http://127.0.0.1:8801/mcp
+```
+
+Run `/mcp` in a session to check that `knowledge-rag` is connected. A project that
+has it switched off lists it under `disabledMcpServers` in `~/.claude.json`. Enable
+it from the same `/mcp` screen.
+
+Searches are scoped by `category`, which is a book's slug. Claude finds the slugs
+on its own through the server's `list_categories` tool, and `books catalog` prints
+the same list:
+
+```
+search_knowledge(query: "aggregate root", category: "ddd-in-php")
+```
+
+`books` itself never reads or writes `~/.claude.json`. This one command is all
+the wiring it needs.
 
 ## Daily use
 

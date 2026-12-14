@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`./setup.sh` sets up a new Mac in one command.** It creates `~/books`,
+  installs knowledge-rag 4.8.5 into a venv there, runs `cargo install` and loads
+  a keepalive LaunchAgent (`contrib/local.books.plist`) that restarts the daemon
+  when `/health` stops answering. It also applies the engine's journal-mode fix,
+  which until now lived only in one machine's site-packages. Without it, a fresh
+  install sets `journal_mode=WAL` on every start, and under WAL a reindex fails
+  with `(code: 522) disk I/O error`. It is safe to run again, and puts the fix back
+  after a `pip install -U`. The README gains a Quick start and the one
+  `claude mcp add` line that lets Claude Code search the books.
+
 - **The three panes share their border rules.** `Block::merge_borders` arrived in
   ratatui 0.30 and composes crossing box-drawing characters into junctions, so the
   panes now overlap by exactly the row or column their borders occupy
