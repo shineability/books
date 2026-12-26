@@ -703,6 +703,7 @@ mod tests {
             slug: "basecode".into(),
             path: "sources/basecode".into(),
             files: 15,
+            pending: 0,
             bytes: 149_913,
             title: Some("BaseCode".into()),
             author: None,

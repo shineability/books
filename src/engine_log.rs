@@ -20,6 +20,26 @@ pub fn is_watcher_pass(line: &str) -> bool {
     line.contains("[WATCHER] Auto-reindexed:")
 }
 
+/// `[WATCHER] 7 file(s) changed, starting incremental reindex...`
+pub fn is_watcher_start(line: &str) -> bool {
+    line.contains("[WATCHER]") && line.contains("starting incremental reindex")
+}
+
+/// `[WATCHER] Reindex failed: ...`
+pub fn is_watcher_failure(line: &str) -> bool {
+    line.contains("[WATCHER] Reindex failed")
+}
+
+/// `[INDEX] Progress: 208/264 (78%) — 0 new, 12 skipped` -> `Some((208, 78, 12))`
+///
+/// Files looked at, the percentage, and how many of them had not changed.
+pub fn index_progress(line: &str) -> Option<(usize, u8, usize)> {
+    let (done, rest) = line.split_once("[INDEX] Progress: ")?.1.split_once('/')?;
+    let percent = rest.split_once('(')?.1.split_once("%)")?.0;
+    let skipped = rest.strip_suffix(" skipped")?.rsplit(' ').next()?;
+    Some((done.parse().ok()?, percent.parse().ok()?, skipped.parse().ok()?))
+}
+
 /// `[INFO] Indexed 23 documents with 678 chunks`
 ///
 /// The end of a startup build. Split across two substrings because the count
@@ -59,6 +79,15 @@ mod tests {
         assert!(!is_watcher_pass(
             "[WATCHER] 10 file(s) changed, starting incremental reindex..."
         ));
+        assert!(is_watcher_start(
+            "[WATCHER] 7 file(s) changed, starting incremental reindex..."
+        ));
+        assert!(is_watcher_failure("[WATCHER] Reindex failed: disk full"));
+        assert_eq!(
+            index_progress("[INDEX] Progress: 208/264 (78%) — 5 new, 12 skipped"),
+            Some((208, 78, 12))
+        );
+        assert_eq!(index_progress("[INDEX] Scanning 264 documents..."), None);
         assert!(is_initial_index_done("[INFO] Indexed 23 documents with 678 chunks"));
         assert!(is_process_start("[INFO] Loaded config from /x/config.yaml"));
         assert_eq!(bm25_size("[INFO] BM25 index built with 678 documents"), Some(678));

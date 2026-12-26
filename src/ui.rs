@@ -90,8 +90,8 @@ const SEL_BG: Color = Color::Indexed(237);
 /// The one accent. Reserved for the cursor and for work in progress.
 const ACCENT: Color = Color::Cyan;
 
-/// The sidebar's right-hand column: wide enough for "999 files".
-const META_W: u16 = 9;
+/// The sidebar's right-hand column: wide enough for "99 waiting".
+const META_W: u16 = 10;
 
 /// The narrowest the sidebar may be measured or nudged to. Below this a slug is
 /// unreadable and the pane is worth no rows at all.
@@ -975,6 +975,14 @@ impl App {
             Span::styled(glyph, Style::new().fg(colour)),
             Span::styled(format!(" :{}  ", ix.port), dim),
             state,
+            Span::styled(
+                match self.indexing() {
+                    (true, Some(percent)) => format!("   indexing {percent}%"),
+                    (true, None) => "   indexing".into(),
+                    (false, _) => String::new(),
+                },
+                Style::new().fg(ACCENT),
+            ),
             Span::styled("   ", dim),
             match ix.chunks {
                 Some(n) => Span::styled(format!("{n} chunks"), dim),
@@ -984,6 +992,18 @@ impl App {
             bm25,
             Span::styled(format!("   {}", human_bytes(ix.index_bytes)), dim),
         ])
+    }
+
+    /// Whether the daemon is indexing, and how far it is.
+    ///
+    /// A job started from this screen reports its own progress. A pass the daemon
+    /// started by itself shows up only in its log.
+    fn indexing(&self) -> (bool, Option<u8>) {
+        match self.job.as_ref().filter(|j| !j.finished()) {
+            Some(j) => (true, j.progress.percent),
+            None if matches!(self.pending, Some(Pending::FirstBuild { .. })) => (true, None),
+            None => (self.library.index.indexing, self.library.index.percent),
+        }
     }
 
     /// How wide the sidebar has to be to hold its longest slug, within reason.
@@ -1048,12 +1068,14 @@ impl App {
         }
     }
 
-    /// One table row: the slug, and its file count right-aligned.
+    /// One table row: the slug, and right-aligned its file count, or what still
+    /// has to happen before the book is indexed.
     fn tree_row(&self, s: &Source) -> TableRow<'static> {
         // A book with no category is indexed but unreachable by name, which is
         // the one thing that can still be wrong with one.
         let meta = if self.library.index.addresses(&s.slug) {
-            Line::styled(format!("{} files", s.files), Style::new().fg(DIM))
+            let (text, colour) = book_state(s, self.indexing().0);
+            Line::styled(text, Style::new().fg(colour))
         } else {
             Line::styled("general", Style::new().fg(Color::Red))
         };
@@ -1224,6 +1246,7 @@ impl App {
                 },
             ),
             field("files", Span::raw(s.files.to_string())),
+            field("index", index_state(s, self.indexing().0)),
             field("size", Span::raw(human_bytes(s.bytes))),
             field("path", Span::styled(tilde(&s.path), Style::new().fg(DIM))),
             field(
@@ -1553,6 +1576,28 @@ fn pack(items: Vec<(Span<'static>, Span<'static>)>, width: usize) -> Vec<Line<'s
     lines
 }
 
+/// A book's slot in the sidebar.
+fn book_state(s: &Source, indexing: bool) -> (String, Color) {
+    match (s.pending, indexing) {
+        (0, _) => (format!("{} files", s.files), DIM),
+        (_, true) => ("indexing".into(), ACCENT),
+        (n, false) => (format!("{n} waiting"), Color::Yellow),
+    }
+}
+
+/// The same state in the detail pane, where there is room to say what it means.
+fn index_state(s: &Source, indexing: bool) -> Span<'static> {
+    let files = if s.pending == 1 { "file" } else { "files" };
+    match (s.pending, indexing) {
+        (0, _) => Span::raw("up to date"),
+        (n, true) => Span::styled(format!("indexing, {n} {files} to go"), Style::new().fg(ACCENT)),
+        (n, false) => Span::styled(
+            format!("waiting, {n} {files} to go"),
+            Style::new().fg(Color::Yellow),
+        ),
+    }
+}
+
 fn daemon_glyph(d: &DaemonState) -> (&'static str, Color) {
     match d {
         DaemonState::Running { .. } => ("●", Color::Green),
@@ -1586,5 +1631,39 @@ fn tilde(p: &Path) -> String {
             }
         }
         None => s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn book(pending: usize) -> Source {
+        Source {
+            slug: "basecode".into(),
+            path: "sources/basecode".into(),
+            files: 15,
+            pending,
+            bytes: 149_913,
+            title: None,
+            author: None,
+            summary: None,
+            keywords: vec![],
+        }
+    }
+
+    #[test]
+    fn only_a_book_with_pending_files_is_marked() {
+        assert_eq!(book_state(&book(0), false), ("15 files".into(), DIM));
+        assert_eq!(book_state(&book(0), true), ("15 files".into(), DIM));
+        assert_eq!(book_state(&book(2), true), ("indexing".into(), ACCENT));
+        assert_eq!(book_state(&book(2), false), ("2 waiting".into(), Color::Yellow));
+    }
+
+    #[test]
+    fn the_detail_pane_counts_what_is_left() {
+        assert_eq!(index_state(&book(0), true).content, "up to date");
+        assert_eq!(index_state(&book(1), true).content, "indexing, 1 file to go");
+        assert_eq!(index_state(&book(7), false).content, "waiting, 7 files to go");
     }
 }

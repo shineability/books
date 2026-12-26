@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **The screen shows which books are being indexed.** A book with new or changed
+  files says `indexing` in the sidebar while the daemon works on it, or `2 waiting`
+  when the daemon has not started, and the top line shows how far the pass is.
+  Before, the only sign was a progress line in the log that counted the whole
+  library. A full rebuild marks no single book, because no file has changed.
+
 - **`books completions zsh` prints a tab-completion script.** It completes the
   subcommands, their options and the book slugs, so `books reindex` no longer needs
   a slug typed from memory. Slugs are read from `books catalog` on each Tab, so a

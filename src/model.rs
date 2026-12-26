@@ -13,6 +13,9 @@ pub struct Source {
     pub slug: String,
     pub path: PathBuf,
     pub files: usize,
+    /// How many of those files the index does not hold as they are on disk now:
+    /// new, or changed since they were last indexed.
+    pub pending: usize,
     pub bytes: u64,
     /// Title and author from the book's own `book.json`, when it has one.
     ///
@@ -55,6 +58,11 @@ pub struct Index {
     /// built lazily on the first query, so a freshly restarted daemon carries a
     /// figure describing its predecessor.
     pub bm25_current: bool,
+    /// Whether the running daemon is in the middle of an automatic pass.
+    pub indexing: bool,
+    /// How far that pass is. The log says so in steps of about 10%, and not at
+    /// all for a pass over fewer than 100 files.
+    pub percent: Option<u8>,
     pub daemon: DaemonState,
 }
 

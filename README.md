@@ -330,6 +330,14 @@ In the screen:
 | `r` | refresh |
 | `q` | quit |
 
+The sidebar shows what each book still needs:
+
+| Label | |
+|---|---|
+| `15 files` | everything is indexed |
+| `indexing` | it has new or changed files, and the daemon is working on them |
+| `2 waiting` | it has new or changed files, and the daemon has not started on them |
+
 Neither key reindexes only what changed — an earlier version of this table said
 `i` did, and it does not. Both re-embed the whole library; `i` merely does it
 without taking search down. **To reindex one book, use `books reindex <slug>`.**

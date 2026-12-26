@@ -6,7 +6,9 @@
 
 use crate::model::{Bm25Health, DaemonState, Index, Library, Source};
 use anyhow::{Context, Result};
+use chrono::{DateTime, Local, NaiveDateTime};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -66,9 +68,20 @@ fn home() -> PathBuf {
 }
 
 pub fn scan(root: &Path) -> Result<Library> {
+    let mut sources = scan_sources(&root.join("sources"))?;
+    let records = indexed_versions(&root.join("data/index_metadata.json"));
+    for s in &mut sources {
+        s.pending = pending_files(&s.path, &s.slug, &records);
+    }
+    let mut index = read_index(root)?;
+    if index.daemon.is_running() {
+        let log = fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
+        let any_pending = sources.iter().any(|s| s.pending > 0);
+        (index.indexing, index.percent) = parse_pass(&log, any_pending);
+    }
     Ok(Library {
-        sources: scan_sources(&root.join("sources"))?,
-        index: read_index(root)?,
+        sources,
+        index,
         root: root.to_path_buf(),
     })
 }
@@ -91,6 +104,7 @@ fn scan_sources(dir: &Path) -> Result<Vec<Source>> {
             slug: entry.file_name().to_string_lossy().into_owned(),
             path,
             files,
+            pending: 0,
             bytes,
             title,
             author,
@@ -217,6 +231,8 @@ fn read_index(root: &Path) -> Result<Index> {
         index_bytes: dir_bytes(&root.join("data")),
         bm25: bm25.map(|(n, _)| n),
         bm25_current: bm25.is_some_and(|(_, current)| current),
+        indexing: false,
+        percent: None,
         daemon: daemon_state(root),
         root: root.to_path_buf(),
     })
@@ -275,6 +291,55 @@ pub fn unindexed_documents(root: &Path) -> Vec<String> {
         .collect();
     missing.sort();
     missing
+}
+
+/// The modification time and size each file had when it was last indexed, by its
+/// path below `sources/`.
+///
+/// This is the engine's own record, and the same two values decide there whether
+/// a file needs indexing. The engine saves it when a pass ends, so a book leaves
+/// the pending state all at once rather than file by file. No readable record
+/// means nothing has been indexed, not an error.
+fn indexed_versions(path: &Path) -> HashMap<String, (NaiveDateTime, u64)> {
+    let records: HashMap<String, serde_json::Value> = fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    records
+        .values()
+        .filter_map(|r| {
+            let rel = r.get("source")?.as_str()?.split_once("/sources/")?.1;
+            // Python's `isoformat()`: local time, with no zone.
+            let modified = r.get("file_mtime")?.as_str()?.parse().ok()?;
+            Some((rel.to_string(), (modified, r.get("file_size")?.as_u64()?)))
+        })
+        .collect()
+}
+
+/// Markdown files of one book that are new, or changed since they were indexed.
+fn pending_files(
+    book: &Path,
+    slug: &str,
+    records: &HashMap<String, (NaiveDateTime, u64)>,
+) -> usize {
+    markdown_under(book, book)
+        .iter()
+        .filter(|rel| {
+            let Some((modified, size)) = records.get(&format!("{slug}/{rel}")) else {
+                return true;
+            };
+            let Ok(meta) = fs::metadata(book.join(rel)) else {
+                return false; // deleted while we were looking
+            };
+            let Ok(on_disk) = meta.modified() else {
+                return false;
+            };
+            let on_disk = DateTime::<Local>::from(on_disk).naive_local();
+            // Python keeps the time as a float, so the last microsecond is rounded.
+            let apart = (on_disk - *modified).num_microseconds().unwrap_or(i64::MAX);
+            meta.len() != *size || apart.abs() > 2
+        })
+        .count()
 }
 
 /// Every `.md` file under `dir`, as a path relative to `base`.
@@ -408,6 +473,38 @@ fn parse_last_bm25(log: &str) -> Option<(usize, bool)> {
         }
     }
     count.map(|n| (n, !started_since))
+}
+
+/// Whether the last process in a log is in the middle of a watcher pass, and how
+/// far it is.
+///
+/// The engine reports the end of a pass only when the pass changed something, so
+/// a start with no end is not enough. A pass counts as running while files are
+/// pending, or once its progress shows files that were not skipped: that is how a
+/// new engine version re-embeds a library whose files have not changed.
+fn parse_pass(log: &str, any_pending: bool) -> (bool, Option<u8>) {
+    use crate::engine_log::{
+        index_progress, is_process_start, is_watcher_failure, is_watcher_pass, is_watcher_start,
+    };
+    let mut started = false;
+    let mut progress = None;
+    for line in log.lines() {
+        if is_process_start(line) || is_watcher_pass(line) || is_watcher_failure(line) {
+            started = false;
+            progress = None;
+        } else if is_watcher_start(line) {
+            started = true;
+            progress = None;
+        } else if started && let Some(p) = index_progress(line) {
+            progress = Some(p);
+        }
+    }
+    let working = progress.is_some_and(|(done, _, skipped)| skipped < done);
+    if started && (any_pending || working) {
+        (true, progress.map(|(_, percent, _)| percent))
+    } else {
+        (false, None)
+    }
 }
 
 /// The daemon's state, preferring knowledge-rag's own lock file over the pidfile
@@ -600,6 +697,99 @@ mod tests {
         dir
     }
 
+    /// A book as the engine recorded it: `01.md` indexed, with this time and size.
+    fn recorded_book(tag: &str, modified: DateTime<Local>, size: u64) -> PathBuf {
+        let dir = scratch(tag);
+        let file = dir.join("sources/nes-book/01.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "# x\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(at(1_788_820_420_123_456).into())
+            .unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::write(
+            dir.join("data/index_metadata.json"),
+            serde_json::json!({ "a1": {
+                "source": "/Users/x/books/sources/nes-book/01.md",
+                "file_mtime": modified.format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
+                "file_size": size,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn at(micros: i64) -> DateTime<Local> {
+        DateTime::<Local>::from(std::time::SystemTime::UNIX_EPOCH)
+            + chrono::Duration::microseconds(micros)
+    }
+
+    #[test]
+    fn a_file_indexed_as_it_is_on_disk_is_not_pending() {
+        // One microsecond off: Python rounds the time through a float.
+        let dir = recorded_book("indexed", at(1_788_820_420_123_457), 4);
+        assert_eq!(scan(&dir).unwrap().sources[0].pending, 0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_new_or_changed_file_is_pending() {
+        let older = recorded_book("older", at(1_788_820_419_123_456), 4);
+        assert_eq!(scan(&older).unwrap().sources[0].pending, 1);
+        fs::remove_dir_all(&older).ok();
+
+        let resized = recorded_book("resized", at(1_788_820_420_123_456), 5);
+        assert_eq!(scan(&resized).unwrap().sources[0].pending, 1);
+        fs::write(resized.join("sources/nes-book/02.md"), "# y\n").unwrap();
+        assert_eq!(scan(&resized).unwrap().sources[0].pending, 2);
+        fs::remove_dir_all(&resized).ok();
+    }
+
+    #[test]
+    fn without_a_record_every_file_is_pending() {
+        let dir = indexed_root("norecord", &["a/01.md", "a/02.md"], &[], "/x");
+        assert_eq!(scan(&dir).unwrap().sources[0].pending, 2);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    const START: &str = "[WATCHER] 7 file(s) changed, starting incremental reindex...\n";
+
+    #[test]
+    fn a_pass_runs_from_its_start_line_to_its_end_line() {
+        let running = format!("{START}[INDEX] Progress: 208/264 (78%) — 0 new, 200 skipped\n");
+        assert_eq!(parse_pass(&running, true), (true, Some(78)));
+        for end in [
+            "[WATCHER] Auto-reindexed: 7 new, 0 updated, 0 deleted\n",
+            "[WATCHER] Reindex failed: disk full\n",
+            "[INFO] Loaded config from /x/config.yaml\n",
+        ] {
+            assert_eq!(parse_pass(&format!("{running}{end}"), true), (false, None));
+        }
+    }
+
+    #[test]
+    fn a_small_pass_runs_without_a_percentage() {
+        assert_eq!(parse_pass(START, true), (true, None));
+    }
+
+    /// The engine logs no end line for a pass that found nothing to do.
+    #[test]
+    fn a_pass_that_changed_nothing_does_not_look_stuck() {
+        assert_eq!(parse_pass(START, false), (false, None));
+        let skipped = format!("{START}[INDEX] Progress: 260/264 (98%) — 0 new, 260 skipped\n");
+        assert_eq!(parse_pass(&skipped, false), (false, None));
+    }
+
+    #[test]
+    fn re_embedding_unchanged_files_is_still_a_pass() {
+        let log = format!("{START}[INDEX] Progress: 26/264 (9%) — 0 new, 0 skipped\n");
+        assert_eq!(parse_pass(&log, false), (true, Some(9)));
+    }
+
     /// `books add` waits on this count, so it must see one book and not its
     /// neighbours — including a neighbour whose slug is a prefix of it.
     #[test]
@@ -697,6 +887,8 @@ mod tests {
             index_bytes: 0,
             bm25,
             bm25_current: true,
+            indexing: false,
+            percent: None,
             daemon: DaemonState::Stopped,
         }
     }
