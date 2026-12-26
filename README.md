@@ -286,6 +286,14 @@ search_knowledge(query: "aggregate root", category: "ddd-in-php")
 `books` itself never reads or writes `~/.claude.json`. This one command is all
 the wiring it needs.
 
+`books catalog --summary` adds what each book covers. It reads two optional fields
+from the book's `book.json`, and a book without them is listed by title:
+
+```json
+"summary": "Practical habits for writing code that is easy to read.",
+"keywords": ["readability", "guard clauses", "naming"]
+```
+
 ## Daily use
 
 ```bash
@@ -296,7 +304,16 @@ books stop
 books restart
 books rebuild             # re-index everything from sources/
 books catalog [--json]    # every indexed book and the category that reaches it
+books catalog --summary   # the same, with what each book covers
 ```
+
+Tab completion for zsh, book slugs included, goes in any directory on your `fpath`:
+
+```bash
+books completions zsh > ~/.zsh/completions/_books
+```
+
+Open a new shell afterwards. Run it again after an update that adds a command.
 
 In the screen:
 

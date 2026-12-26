@@ -29,6 +29,7 @@ fn main() -> Result<()> {
         "reindex" => reindex_cmd(),
         "rebuild" => rebuild(),
         "catalog" => catalog_cmd(),
+        "completions" => completions_cmd(),
         "serve" => daemon_cmd(ui::Action::Serve, "serve", FIRST_BUILD_WAIT),
         "stop" => daemon_cmd(ui::Action::Stop, "stop", Duration::from_secs(60)),
         "restart" => daemon_cmd(ui::Action::Restart, "restart", Duration::from_secs(600)),
@@ -110,9 +111,12 @@ USAGE
                           same as rebuild. Needs knowledge-rag 4.9 or later:
                           older engines fail it with `0 indexed, N errors`.
                           See README.
-  books catalog [--json]  list every indexed book with its category, for
-                          scripts. Claude finds the same slugs on its own
-                          through the server's list_categories tool
+  books catalog [--summary | --json]
+                          list every indexed book with its category. --summary
+                          adds what each book covers, from `summary` and
+                          `keywords` in its book.json. --json is for scripts
+  books completions zsh   print the zsh completion script. Save it as `_books`
+                          in a directory on your fpath
   books --list            print books and index health
   books --render WxH [keys] [settle-secs]
                           draw one frame to stdout, for checking the layout
@@ -136,6 +140,7 @@ ENVIRONMENT
 /// the on-disk layout and going stale when it changes.
 fn catalog_cmd() -> Result<()> {
     let json = std::env::args().any(|a| a == "--json");
+    let summary = std::env::args().any(|a| a == "--summary");
     let root = discover::books_root();
     let library = discover::scan(&root)?;
 
@@ -148,17 +153,7 @@ fn catalog_cmd() -> Result<()> {
         let books: Vec<_> = library
             .sources
             .iter()
-            .map(|s| {
-                serde_json::json!({
-                    "category": s.slug,
-                    "title": s.title.clone().unwrap_or_else(|| s.slug.clone()),
-                    "author": s.author,
-                    "port": library.index.port,
-                    "searchable": addressable(&s.slug),
-                    "files": s.files,
-                    "bytes": s.bytes,
-                })
-            })
+            .map(|s| json_entry(s, library.index.port, addressable(&s.slug)))
             .collect();
         println!(
             "{:#}",
@@ -169,6 +164,15 @@ fn catalog_cmd() -> Result<()> {
 
     if library.sources.is_empty() {
         println!("no books under {}", root.join("sources").display());
+        return Ok(());
+    }
+    if summary {
+        let entries: Vec<_> = library
+            .sources
+            .iter()
+            .map(|s| summary_entry(s, addressable(&s.slug)))
+            .collect();
+        println!("{}", entries.join("\n\n"));
         return Ok(());
     }
     for s in &library.sources {
@@ -185,6 +189,54 @@ fn catalog_cmd() -> Result<()> {
         }
     }
     Ok(())
+}
+
+const ZSH_COMPLETION: &str = include_str!("../contrib/_books");
+
+fn completions_cmd() -> Result<()> {
+    match std::env::args().nth(2).as_deref() {
+        Some("zsh") => {
+            print!("{ZSH_COMPLETION}");
+            Ok(())
+        }
+        Some(other) => anyhow::bail!("no completions for {other:?}, only zsh"),
+        None => anyhow::bail!(
+            "name a shell: books completions zsh\n\
+             To install: books completions zsh > ~/.zsh/completions/_books"
+        ),
+    }
+}
+
+/// One book for `catalog --json`. Scripts read these keys, so renaming one is a
+/// breaking change.
+fn json_entry(s: &model::Source, port: u16, addressable: bool) -> serde_json::Value {
+    serde_json::json!({
+        "category": s.slug,
+        "title": s.title.as_deref().unwrap_or(&s.slug),
+        "author": s.author,
+        "summary": s.summary,
+        "keywords": s.keywords,
+        "port": port,
+        "searchable": addressable,
+        "files": s.files,
+        "bytes": s.bytes,
+    })
+}
+
+/// One book for `catalog --summary`. A book without a description still gets its
+/// heading line, so a freshly added one is visible before anybody describes it.
+fn summary_entry(s: &model::Source, addressable: bool) -> String {
+    let mut out = format!("{} — {}", s.slug, s.title.as_deref().unwrap_or(&s.slug));
+    if let Some(summary) = &s.summary {
+        out.push_str(&format!("\n  {summary}"));
+    }
+    if !s.keywords.is_empty() {
+        out.push_str(&format!("\n  Keywords: {}", s.keywords.join(", ")));
+    }
+    if !addressable {
+        out.push_str("\n  no category mapping — a scoped search cannot reach it");
+    }
+    out
 }
 
 /// Convert a PDF into a source and rebuild the index.
@@ -640,4 +692,70 @@ fn list() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn described(summary: Option<&str>, keywords: &[&str]) -> model::Source {
+        model::Source {
+            slug: "basecode".into(),
+            path: "sources/basecode".into(),
+            files: 15,
+            bytes: 149_913,
+            title: Some("BaseCode".into()),
+            author: None,
+            summary: summary.map(str::to_string),
+            keywords: keywords.iter().map(|k| k.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_described_book_shows_its_summary_and_keywords() {
+        assert_eq!(
+            summary_entry(&described(Some("Readable code."), &["naming", "guard clauses"]), true),
+            "basecode — BaseCode\n  Readable code.\n  Keywords: naming, guard clauses"
+        );
+    }
+
+    #[test]
+    fn an_undescribed_book_still_gets_its_heading() {
+        assert_eq!(summary_entry(&described(None, &[]), true), "basecode — BaseCode");
+    }
+
+    #[test]
+    fn the_json_carries_every_key_a_script_reads() {
+        assert_eq!(
+            json_entry(&described(Some("Readable code."), &["naming"]), 8801, true),
+            serde_json::json!({
+                "category": "basecode",
+                "title": "BaseCode",
+                "author": null,
+                "summary": "Readable code.",
+                "keywords": ["naming"],
+                "port": 8801,
+                "searchable": true,
+                "files": 15,
+                "bytes": 149_913,
+            })
+        );
+    }
+
+    #[test]
+    fn completion_offers_every_subcommand() {
+        for command in [
+            "serve", "stop", "restart", "add", "rebuild", "reindex", "catalog", "completions",
+        ] {
+            assert!(
+                ZSH_COMPLETION.contains(&format!("'{command}:")),
+                "{command} is missing from contrib/_books"
+            );
+        }
+    }
+
+    #[test]
+    fn a_book_no_search_can_reach_says_so() {
+        assert!(summary_entry(&described(None, &[]), false).contains("no category mapping"));
+    }
 }

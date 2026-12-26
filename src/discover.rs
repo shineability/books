@@ -86,6 +86,7 @@ fn scan_sources(dir: &Path) -> Result<Vec<Source>> {
         let path = entry.path();
         let (files, bytes) = markdown_size(&path);
         let (title, author) = read_profile(&path);
+        let (summary, keywords) = read_description(&path);
         out.push(Source {
             slug: entry.file_name().to_string_lossy().into_owned(),
             path,
@@ -93,6 +94,8 @@ fn scan_sources(dir: &Path) -> Result<Vec<Source>> {
             bytes,
             title,
             author,
+            summary,
+            keywords,
         });
     }
     out.sort_by(|a, b| a.slug.cmp(&b.slug));
@@ -104,20 +107,37 @@ fn scan_sources(dir: &Path) -> Result<Vec<Source>> {
 /// Deliberately forgiving: a malformed or absent profile costs a nicer label, not
 /// a failed scan, so every error path here returns `(None, None)`.
 fn read_profile(dir: &Path) -> (Option<String>, Option<String>) {
-    let Ok(raw) = fs::read_to_string(dir.join("book.json")) else {
+    let Some(v) = profile_json(dir) else {
         return (None, None);
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return (None, None);
+    (text(v.get("title")), text(v.get("author")))
+}
+
+/// Summary and keywords out of a source's `book.json`, as forgiving as
+/// `read_profile`: a book nobody has described yet is still a book.
+fn read_description(dir: &Path) -> (Option<String>, Vec<String>) {
+    let Some(v) = profile_json(dir) else {
+        return (None, Vec::new());
     };
-    let field = |k: &str| {
-        v.get(k)
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    (field("title"), field("author"))
+    let keywords = v
+        .get("keywords")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|k| text(Some(k))).collect())
+        .unwrap_or_default();
+    (text(v.get("summary")), keywords)
+}
+
+fn profile_json(dir: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(dir.join("book.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// A trimmed, non-empty string, or nothing.
+fn text(v: Option<&serde_json::Value>) -> Option<String> {
+    v.and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// What the daemon will actually index: `supported_formats` is `.md`, so a book's
@@ -771,6 +791,33 @@ mod tests {
         let d = scratch("emptytitle");
         fs::write(d.join("book.json"), r#"{"title":"   ","author":"Someone"}"#).unwrap();
         assert_eq!(read_profile(&d), (None, Some("Someone".into())));
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_profile_supplies_the_summary_and_keywords() {
+        let d = scratch("description");
+        fs::write(
+            d.join("book.json"),
+            r#"{"summary":" Readable code. ","keywords":["naming"," ",7,"guard clauses"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_description(&d),
+            (
+                Some("Readable code.".into()),
+                vec!["naming".to_string(), "guard clauses".to_string()]
+            )
+        );
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_book_nobody_described_is_not_an_error() {
+        let d = scratch("nodescription");
+        assert_eq!(read_description(&d), (None, vec![]));
+        fs::write(d.join("book.json"), r#"{"title":"T","keywords":"naming"}"#).unwrap();
+        assert_eq!(read_description(&d), (None, vec![]));
         fs::remove_dir_all(&d).ok();
     }
 }

@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`books completions zsh` prints a tab-completion script.** It completes the
+  subcommands, their options and the book slugs, so `books reindex` no longer needs
+  a slug typed from memory. Slugs are read from `books catalog` on each Tab, so a
+  new book completes without regenerating the script.
+
+- **`books catalog --summary` says what each book covers.** A slug such as
+  `basecode` tells a reader nothing about its subject, so a book's `book.json` can
+  now carry a `summary` and `keywords`. A book without them is still listed by
+  title, and `catalog --json` carries both fields.
+
 - **`./setup.sh` sets up a new Mac in one command.** It creates `~/books`,
   installs knowledge-rag 5.2.0 into a venv there, runs `cargo install` and loads
   a keepalive LaunchAgent (`contrib/local.books.plist`) that restarts the daemon

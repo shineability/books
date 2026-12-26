@@ -21,6 +21,10 @@ pub struct Source {
     /// available as a fallback label.
     pub title: Option<String>,
     pub author: Option<String>,
+    /// What the book covers, from the same `book.json`. Written by hand or by
+    /// Claude, never derived: `books add` measures layout, not meaning.
+    pub summary: Option<String>,
+    pub keywords: Vec<String>,
 }
 
 /// The search engine: one config, one index, one daemon, rooted at `~/books`.

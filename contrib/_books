@@ -1,0 +1,40 @@
+#compdef books
+# zsh completion for books. Slugs come from `books catalog`, so the list follows
+# the library.
+
+_books_slugs() {
+  local -a slugs
+  slugs=(${(f)"$(books catalog 2>/dev/null | awk '/^  [a-z0-9]/ {s=$1; $1=""; sub(/^ +/, ""); print s ":" $0}')"})
+  _describe 'book' slugs
+}
+
+_books() {
+  local -a commands
+  commands=(
+    'serve:start the daemon and wait until it is serving'
+    'stop:stop the daemon'
+    'restart:stop and start the daemon'
+    'add:convert a PDF and rebuild the index'
+    'rebuild:delete the index and build it again'
+    'reindex:reindex one book, or the whole library'
+    'catalog:list every book with its category'
+    'completions:print the zsh completion script'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+    _values 'option' '--list[print books and index health]'
+    return
+  fi
+  local cmd=$words[2]
+  shift words
+  (( CURRENT-- ))
+  case $cmd in
+    add)     _arguments '--yes[accept without asking]' '1:PDF:_files -g "*.(#i)pdf"' ;;
+    serve)   _arguments '--yes[accept a rebuild without asking]' ;;
+    reindex) _arguments '(1)--full[reindex the whole library in place]' '(--full)1:book:_books_slugs' ;;
+    completions) _values 'shell' zsh ;;
+    catalog) _arguments '(--json)--summary[add what each book covers]' '(--summary)--json[print JSON for scripts]' ;;
+  esac
+}
+
+_books "$@"
