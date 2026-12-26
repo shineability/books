@@ -7,6 +7,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `./setup.sh` works on Linux, tested on Debian 13 and Ubuntu 24.04. It skips the service
+  that restarts the search engine, which needs macOS.
+
 ### Changed
 
 - The project is now called `books-cli`. The command is still `books`, and links to the

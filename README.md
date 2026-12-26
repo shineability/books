@@ -4,7 +4,7 @@ Local RAG for your PDF books: make them searchable for Claude Code and other AI 
 
 The `books` command turns a PDF into clean Markdown and keeps a local search engine running over
 all your books. Claude searches them while you work, and can name the page an answer
-comes from. The books and the index stay on your Mac. Claude receives only the
+comes from. The books and the index stay on your computer. Claude receives only the
 passages it finds.
 
 ![The books screen: the library on the left, search results with page numbers on the right](docs/images/screen.png)
@@ -18,25 +18,39 @@ passages it finds.
 - Searches by keyword and by meaning, in one book or in all of them
 - Connects to Claude Code, and can tell every session which books you have
 - Shows your books, the indexing progress and the health of the index on one screen
-- Runs on your own Mac, and restarts the search engine when it stops
+- Runs on your own computer. On a Mac, the search engine also restarts by itself
 
 ## Requirements
 
-- A Mac with [**Homebrew**](https://brew.sh)
+- A Mac with [**Homebrew**](https://brew.sh), or Linux
 - [**Rust**](https://rustup.rs) 1.88 or later
 - Your own PDF books
 
 ## Installation
 
+Install the tools it needs, on a Mac:
+
 ```bash
 brew install poppler python@3.12
+```
+
+Or on Debian and Ubuntu:
+
+```bash
+sudo apt install git curl build-essential poppler-utils python3 python3-venv
+```
+
+Then, on both:
+
+```bash
 git clone https://github.com/shineability/books-cli.git ~/Sites/books
 cd ~/Sites/books
 ./setup.sh
 ```
 
-`setup.sh` installs everything, starts the search engine and keeps it running. It is
-safe to run again.
+`setup.sh` installs everything and is safe to run again. On a Mac it also starts the
+search engine and keeps it running. On Linux, run `books serve` after the install and
+after every reboot. See [**Mac and Linux**](docs/install.md#mac-and-linux).
 
 Add your first book and tell Claude Code where to search:
 
@@ -47,7 +61,7 @@ claude mcp add --transport http --scope user knowledge-rag http://127.0.0.1:8801
 
 Other tools that support MCP over HTTP should work too, but only Claude Code is tested.
 
-Not on a Mac, or rather install by hand? See [**Installing**](docs/install.md).
+Rather install by hand? See [**Installing**](docs/install.md).
 
 ## Usage
 

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Set up books on a Mac: the knowledge base root, the search engine and the
+# Set up books on a Mac or Linux: the knowledge base root, the search engine and the
 # `books` binary. Safe to run again; every step skips what is already in place.
 #
 #   ./setup.sh                  everything
 #   ./setup.sh --no-install     skip `cargo install` (keep the installed binary)
 #   ./setup.sh --no-keepalive   skip the LaunchAgent that restarts the daemon
+#                               (always skipped on Linux, which has no launchd)
 #   ./setup.sh --print-plist    print the LaunchAgent it would install, and exit
 #
 # BOOKS_ROOT picks the root (default ~/books). PYTHON picks the interpreter for
-# the engine's venv (default python3.12).
+# the engine's venv (default python3.12 on a Mac, python3 on Linux; 3.10+).
 
 set -euo pipefail
 
@@ -17,19 +18,30 @@ LABEL="local.books"
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
 ROOT="${BOOKS_ROOT:-$HOME/books}"
-PYTHON="${PYTHON:-python3.12}"
 BOOKS_BIN="${CARGO_HOME:-$HOME/.cargo}/bin/books"
 AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 install_binary=1
 keepalive=1
+if [ "$(uname)" = Darwin ]; then
+  PYTHON="${PYTHON:-python3.12}"
+  poppler_hint="brew install poppler"
+  python_hint="brew install python@3.12"
+  shell_rc="~/.zshrc"
+else
+  keepalive=0
+  PYTHON="${PYTHON:-python3}"
+  poppler_hint="install it with your package manager, e.g. sudo apt install poppler-utils"
+  python_hint="install it with your package manager, e.g. sudo apt install python3 python3-venv"
+  shell_rc="~/.bashrc"
+fi
 print_plist=0
 for arg in "$@"; do
   case "$arg" in
     --no-install) install_binary=0 ;;
     --no-keepalive) keepalive=0 ;;
     --print-plist) print_plist=1 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -60,10 +72,10 @@ fi
 # ---------------------------------------------------------------- requirements
 say "Checking requirements"
 command -v pdftohtml >/dev/null && command -v pdfinfo >/dev/null \
-  || fail "poppler is missing: brew install poppler"
+  || fail "poppler is missing: $poppler_hint"
 ok "poppler"
 command -v "$PYTHON" >/dev/null \
-  || fail "$PYTHON is missing: brew install python@3.12 (or set PYTHON=/path/to/python3.x, 3.10+)"
+  || fail "$PYTHON is missing: $python_hint (or set PYTHON=/path/to/python3.x, 3.10+)"
 ok "$("$PYTHON" -V)"
 if [ "$install_binary" = 1 ]; then
   command -v cargo >/dev/null || fail "cargo is missing: install Rust from https://rustup.rs"
@@ -108,13 +120,12 @@ if [ "$install_binary" = 1 ]; then
   ok "$BOOKS_BIN"
   case ":$PATH:" in
     *":$(dirname "$BOOKS_BIN"):"*) ;;
-    *) ok "add it to your PATH: echo 'export PATH=\"$(dirname "$BOOKS_BIN"):\$PATH\"' >> ~/.zshrc" ;;
+    *) ok "add it to your PATH: echo 'export PATH=\"$(dirname "$BOOKS_BIN"):\$PATH\"' >> $shell_rc" ;;
   esac
 fi
 
 # -------------------------------------------------------------- the keepalive
 if [ "$keepalive" = 1 ]; then
-  [ "$(uname)" = Darwin ] || fail "the keepalive is a macOS LaunchAgent; rerun with --no-keepalive"
   [ -x "$BOOKS_BIN" ] || fail "no books binary at $BOOKS_BIN for the keepalive to run"
   say "Installing the keepalive ($AGENT)"
   mkdir -p "$(dirname "$AGENT")"

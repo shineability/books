@@ -8,8 +8,8 @@ out, or to find out where things are.
 | | |
 |---|---|
 | Rust | 1.88 or later |
-| Python | 3.10 or later. `setup.sh` uses 3.12 unless you set `PYTHON` |
-| poppler | `brew install poppler`, for `pdftohtml` and `pdfinfo` |
+| Python | 3.10 or later. `setup.sh` uses `python3.12` on a Mac and `python3` on Linux, unless you set `PYTHON` |
+| poppler | `brew install poppler` or `sudo apt install poppler-utils`, for `pdftohtml` and `pdfinfo` |
 | Search engine | [**knowledge-rag**](https://pypi.org/project/knowledge-rag/) 5.2.0, installed by `setup.sh` |
 
 The converter itself needs no Python packages.
@@ -28,13 +28,27 @@ touching your library.
 
 | Option | |
 |---|---|
-| `--no-keepalive` | do not install the service that restarts the search engine |
+| `--no-keepalive` | do not install the service that restarts the search engine (Mac only) |
 | `--no-install` | keep the `books` program that is already installed |
 | `--print-plist` | show the service file and stop |
 
-> **Mac only.** The keepalive is a macOS LaunchAgent, and nothing here has been tested
-> on another system. Elsewhere, run `./setup.sh --no-keepalive` and start the search
-> engine with `books serve`, again after every reboot.
+## Mac and Linux
+
+`setup.sh` works on both. The main difference is what keeps the search engine running:
+
+| | Mac | Linux |
+|---|---|---|
+| Service manager | `launchd` | usually `systemd` |
+| Set up by `setup.sh` | yes, `~/Library/LaunchAgents/local.books.plist` | no |
+| Starts at login | yes | no, run `books serve` |
+| Restarts after a crash | yes, checked every 60 seconds | no, run `books restart` |
+
+To automate it on Linux, use a `systemd` user timer that does the same as the Mac
+service: check `http://127.0.0.1:8801/health` every minute, and run `books restart` if
+there is no answer. The search engine keeps running in the background after that command
+ends, so set `KillMode=process` in the service, or `systemd` stops it again.
+
+Tested on Debian 13 and Ubuntu 24.04, without a `systemd` timer.
 
 ## By hand
 
@@ -46,7 +60,8 @@ cd ~/Sites/books
 cargo install --path .
 ```
 
-Install the search engine in its own Python environment, then start it:
+Install the search engine in its own Python environment, then start it. On Linux, use
+`python3` instead of `python3.12`:
 
 ```bash
 mkdir -p ~/books/sources
