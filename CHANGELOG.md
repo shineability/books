@@ -11,6 +11,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - The project is now called `books-cli`. The command is still `books`, and links to the
   old repository address keep working.
+- The README shows a screenshot. The diagram moved to `docs/how-it-works.md`.
 
 ## [1.0.0] — 2026-12-26
 

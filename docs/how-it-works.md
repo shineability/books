@@ -4,6 +4,16 @@
 that serves the result. The searching itself is done by
 [**knowledge-rag**](https://pypi.org/project/knowledge-rag/), a separate program.
 
+```
+  a PDF
+    │  books add
+    ▼
+  ~/books/sources/<book>/*.md
+    │  indexed by the daemon
+    ▼
+  search engine on :8801  ◄──  Claude Code
+```
+
 ## One index for all books
 
 Every book is a folder in `~/books/sources`, and the search engine reads that folder

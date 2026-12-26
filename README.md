@@ -7,15 +7,10 @@ all your books. Claude searches them while you work, and can name the page an an
 comes from. The books and the index stay on your Mac. Claude receives only the
 passages it finds.
 
-```
-  a PDF
-    │  books add
-    ▼
-  ~/books/sources/<book>/*.md
-    │  indexed by the daemon
-    ▼
-  search engine on :8801  ◄──  Claude Code
-```
+![The books screen: the library on the left, search results with page numbers on the right](docs/images/screen.png)
+
+*Search results from Eric Evans' [**Domain-Driven Design Reference**](https://www.domainlanguage.com/ddd/reference/),
+[**CC BY 4.0**](https://creativecommons.org/licenses/by/4.0/).*
 
 ## Features
 
