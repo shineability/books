@@ -7,6 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-26
+
+`books-cli` now also installs on Linux. Nothing changes for an existing library.
+
 ### Added
 
 - `./setup.sh` works on Linux, tested on Debian 13 and Ubuntu 24.04. It skips the service
@@ -16,7 +20,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - The project is now called `books-cli`. The command is still `books`, and links to the
   old repository address keep working.
-- The README shows a screenshot. The diagram moved to `docs/how-it-works.md`.
+- The README shows a screenshot and has install steps for Mac and Linux. The diagram
+  moved to `docs/how-it-works.md`.
+- `docs/install.md` explains how Mac and Linux differ, and how to restart the search
+  engine by itself on Linux with `systemd`.
 
 ## [1.0.0] — 2026-12-26
 
@@ -205,6 +212,7 @@ General-purpose converters are built for prose, and these are books about code.
 Docling remains the better tool for a prose-heavy, code-light book, and its
 layout analysis solves the figure-label issue listed under 1.0.0.
 
-[Unreleased]: https://github.com/shineability/books-cli/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/shineability/books-cli/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/shineability/books-cli/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/shineability/books-cli/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/shineability/books-cli/releases/tag/v0.1.0
