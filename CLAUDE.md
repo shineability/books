@@ -11,13 +11,14 @@ commit. One `git show` should tell the whole story: the code, its tests, and the
 line that explains it to a user.
 
 - User-visible changes go under `## [Unreleased]`, in the right subsection
-  (`Added`, `Changed`, `Fixed`, `Removed`).
+  (`Added`, `Changed`, `Fixed`, `Removed`). Add that heading and its compare link with
+  the first change after a release; never leave them there empty.
 - Say why, not just what. "Reads `title` from `book.json`" is the diff; "a source
   with no profile keeps its slug as a label instead of failing the scan" is the
   entry.
 - Purely internal work — a refactor with no behaviour change, a test-only commit —
   needs no entry. If you cannot describe it in terms a user would notice, leave it out.
-- A release moves `[Unreleased]` to a version heading with a date and gets an
+- A release turns `[Unreleased]` into a version heading with a date and gets an
   annotated tag. A `feat` since the last tag bumps the minor version; a breaking
   change (`!`) bumps the major.
 
