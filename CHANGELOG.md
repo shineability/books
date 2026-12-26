@@ -198,6 +198,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **Indexing no longer raises a false `bm25 mismatched` warning.** The keyword
+  index is rebuilt by the first search after a pass, so until then its size
+  differs from the chunk count. The screen called that a problem and advised a
+  restart, which would have cut off a pass still running. It now says `outdated`,
+  and warns only about a difference that indexing does not explain.
+
 - **`books add` no longer restarts the daemon in the middle of indexing.** It
   restarted as soon as the new book's text was searchable, which was before the
   daemon had recorded what it indexed, so the book had to be indexed again. It now

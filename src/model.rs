@@ -58,6 +58,9 @@ pub struct Index {
     /// built lazily on the first query, so a freshly restarted daemon carries a
     /// figure describing its predecessor.
     pub bm25_current: bool,
+    /// Whether an indexing pass has run since that line. The daemon rebuilds BM25
+    /// on the next search, so until then the figure describes the older index.
+    pub bm25_outdated: bool,
     /// Whether the running daemon is in the middle of an automatic pass.
     pub indexing: bool,
     /// How far that pass is. The log says so in steps of about 10%, and not at
@@ -92,6 +95,9 @@ impl Index {
         }
         match (self.chunks, self.bm25) {
             (Some(c), Some(b)) if c == b => Bm25Health::Ok,
+            // Expected, and gone after the next search. A restart, which is what a
+            // mismatch asks for, would cut off a pass that is still running.
+            _ if self.bm25_outdated => Bm25Health::Unknown,
             (Some(c), Some(b)) if c > 0 && b % c == 0 => Bm25Health::Duplicated(b / c),
             (Some(_), Some(_)) => Bm25Health::Mismatched,
             _ => Bm25Health::Unknown,
@@ -107,7 +113,8 @@ pub enum Bm25Health {
     Duplicated(usize),
     /// Populated, but not a clean multiple. Stale or partially rebuilt.
     Mismatched,
-    /// No index built, or the log carries no BM25 line yet.
+    /// No index built, no BM25 line in the log yet, or one from before the last
+    /// indexing pass.
     Unknown,
 }
 

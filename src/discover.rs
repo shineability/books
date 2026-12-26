@@ -229,8 +229,9 @@ fn read_index(root: &Path) -> Result<Index> {
         categories: cfg.category_mappings.into_values().collect(),
         chunks: chunk_count(&root.join("data/chroma_db/chroma.sqlite3")),
         index_bytes: dir_bytes(&root.join("data")),
-        bm25: bm25.map(|(n, _)| n),
-        bm25_current: bm25.is_some_and(|(_, current)| current),
+        bm25: bm25.map(|(n, _, _)| n),
+        bm25_current: bm25.is_some_and(|(_, current, _)| current),
+        bm25_outdated: bm25.is_some_and(|(_, _, outdated)| outdated),
         indexing: false,
         percent: None,
         daemon: daemon_state(root),
@@ -411,28 +412,37 @@ const LIVE_CHUNKS: &str = r"
 
 /// Size of the BM25 corpus, from the last `BM25 index built with N documents`
 /// line in the daemon log. This is the only place the server reports it.
-fn last_bm25(log: &Path) -> Option<(usize, bool)> {
+fn last_bm25(log: &Path) -> Option<(usize, bool, bool)> {
     parse_last_bm25(&fs::read_to_string(log).ok()?)
 }
 
-/// The last BM25 size in a log, and whether the running process wrote it.
+/// The last BM25 size in a log, whether the running process wrote it, and whether
+/// an indexing pass has run since.
 ///
 /// Last, not first: a log accumulates across restarts. And a BM25 line older than
 /// the last `Loaded config from` — the first thing every process prints — belongs
 /// to a predecessor, because BM25 is not built until the first query arrives.
-fn parse_last_bm25(log: &str) -> Option<(usize, bool)> {
+fn parse_last_bm25(log: &str) -> Option<(usize, bool, bool)> {
+    use crate::engine_log::{
+        bm25_size, index_progress, is_process_start, is_watcher_pass, is_watcher_start,
+    };
     let mut count = None;
     let mut started_since = false;
+    let mut indexed_since = false;
     for line in log.lines() {
-        if crate::engine_log::is_process_start(line) {
+        if is_process_start(line) {
             started_since = true;
         }
-        if let Some(n) = crate::engine_log::bm25_size(line) {
+        if is_watcher_start(line) || is_watcher_pass(line) || index_progress(line).is_some() {
+            indexed_since = true;
+        }
+        if let Some(n) = bm25_size(line) {
             count = Some(n);
             started_since = false;
+            indexed_since = false;
         }
     }
-    count.map(|n| (n, !started_since))
+    count.map(|n| (n, !started_since, indexed_since))
 }
 
 /// Whether the last process in a log is in the middle of a watcher pass, and how
@@ -577,7 +587,7 @@ mod tests {
 [INFO] Uvicorn running on http://127.0.0.1:8801
 [INFO] BM25 index built with 678 documents
 ";
-        assert_eq!(parse_last_bm25(log), Some((678, true)));
+        assert_eq!(parse_last_bm25(log), Some((678, true, false)));
     }
 
     /// The shape a failed zero-downtime rebuild leaves behind: the live collection
@@ -811,7 +821,7 @@ mod tests {
 [INFO] Loaded config from /x/config.yaml
 [INFO] Uvicorn running on http://127.0.0.1:8801
 ";
-        assert_eq!(parse_last_bm25(log), Some((678, false)));
+        assert_eq!(parse_last_bm25(log), Some((678, false, false)));
     }
 
     fn index_with(chunks: Option<usize>, bm25: Option<usize>) -> Index {
@@ -823,6 +833,7 @@ mod tests {
             index_bytes: 0,
             bm25,
             bm25_current: true,
+            bm25_outdated: false,
             indexing: false,
             percent: None,
             daemon: DaemonState::Stopped,
@@ -864,6 +875,29 @@ mod tests {
         let mut c = index_with(Some(678), Some(1356));
         c.bm25_current = false;
         assert_eq!(c.bm25_health(), Bm25Health::Unknown);
+    }
+
+    #[test]
+    fn a_bm25_line_from_before_a_pass_is_outdated_until_the_next_build() {
+        let built = "[INFO] BM25 index built with 7492 documents\n";
+        let progress = "[INDEX] Progress: 208/264 (78%) — 0 new, 0 skipped\n";
+        let running = format!("{built}{START}{progress}");
+        assert_eq!(parse_last_bm25(&running), Some((7492, true, true)));
+        let ended = format!("{running}[WATCHER] Auto-reindexed: 7 new, 257 updated, 0 deleted\n");
+        assert_eq!(parse_last_bm25(&ended), Some((7492, true, true)));
+        let searched = format!("{ended}[INFO] BM25 index built with 7380 documents\n");
+        assert_eq!(parse_last_bm25(&searched), Some((7380, true, false)));
+    }
+
+    /// The counts differ during and after every pass that adds or removes chunks.
+    #[test]
+    fn a_difference_caused_by_indexing_is_not_a_problem() {
+        let mut c = index_with(Some(7380), Some(7492));
+        c.bm25_outdated = true;
+        assert_eq!(c.bm25_health(), Bm25Health::Unknown);
+        let mut c = index_with(Some(7380), Some(7380));
+        c.bm25_outdated = true;
+        assert_eq!(c.bm25_health(), Bm25Health::Ok);
     }
 
     /// Guard against a divide-by-zero dressed up as a health verdict.

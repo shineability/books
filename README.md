@@ -321,8 +321,8 @@ In the screen:
 |---|---|
 | `j` / `k`, arrows | move |
 | `g` / `G` | first / last |
-| `Enter`, `Space` | expand or collapse |
-| `h` / `l` | collapse / expand |
+| `Enter`, `/` | search the selected book |
+| `h` / `l`, `←` / `→` | make the sidebar narrower / wider |
 | `Tab` | focus the log pane, then `j` / `k` to scroll it |
 | `s` / `x` / `R` | start / stop / restart the daemon |
 | `i` | reindex in place (re-embeds **every** book) |
@@ -439,6 +439,9 @@ books restart
 
 `bm25` reads `-` when the running daemon has not answered a query yet. BM25 is
 built lazily, so the figure only becomes meaningful after the first search.
+
+After indexing, the two can differ until the next search, which rebuilds BM25. The
+screen then shows `(outdated)`, and `books --list` shows `-`. Nothing is wrong.
 
 ## Why the converter is custom
 

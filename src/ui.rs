@@ -962,6 +962,9 @@ impl App {
                 format!("bm25 {n} populated {k}x"),
                 Style::new().fg(Color::Red),
             ),
+            (Some(n), Bm25Health::Unknown) => {
+                Span::styled(format!("bm25 {n} (outdated)"), Style::new().fg(DIM))
+            }
             (Some(n), _) => Span::styled(
                 format!("bm25 {n} {}", health_label(health)),
                 Style::new().fg(Color::Yellow),
