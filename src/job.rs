@@ -6,6 +6,7 @@
 //! and never blocks on any of it.
 
 use crate::mcp::Client;
+use crate::model::Library;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -259,7 +260,7 @@ fn summarise(result: Option<&Value>) -> String {
 }
 
 /// Block until the daemon's watcher has indexed every file of a newly converted
-/// book, or until `timeout`. Returns how many it saw.
+/// book and the pass is over.
 ///
 /// `books add` does not index anything itself, and the tools that look like they
 /// are for that are both wrong for it. `reindex_documents {"force": true}`
@@ -272,14 +273,48 @@ fn summarise(result: Option<&Value>) -> String {
 ///
 /// The watcher gets the category right only if the mapping exists *before* the
 /// files are written, which is why `add_cmd` registers first and converts second.
-pub fn await_watcher(root: &Path, slug: &str, expected: usize, timeout: Duration) -> usize {
+///
+/// Waits for the end of the pass, not for the book's chunks. The daemon records
+/// which files it indexed only when a pass ends, so restarting it when the chunks
+/// are there but the pass is not over makes it index the book again.
+///
+/// The files are marked as changed first, and again while the daemon does nothing
+/// with them. It answers on its port before its watcher is running, so files
+/// written in between go unseen. Returns false when `timeout` passes first.
+pub fn await_book(root: &Path, slug: &str, timeout: Duration) -> Result<bool> {
     let deadline = Instant::now() + timeout;
-    let mut seen = crate::discover::indexed_file_count(root, slug);
-    while seen < expected && Instant::now() < deadline {
+    let cursor = WatcherCursor::here(root);
+    touch_book(root, slug)?;
+    let mut touched = Instant::now();
+    loop {
+        let library = crate::discover::scan(root)?;
+        if book_finished(&library, slug, &cursor) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        if !library.index.indexing && touched.elapsed() >= UNSEEN_AFTER {
+            touch_book(root, slug)?;
+            touched = Instant::now();
+        }
         thread::sleep(POLL);
-        seen = crate::discover::indexed_file_count(root, slug);
     }
-    seen
+}
+
+/// How long the watcher gets to start on a changed file. It waits 10 seconds for
+/// further changes first.
+const UNSEEN_AFTER: Duration = Duration::from_secs(30);
+
+/// Whether every file of a book is recorded as indexed and a pass has ended since
+/// `cursor`. The record is saved shortly before the pass is over, so it is not
+/// enough by itself.
+fn book_finished(library: &Library, slug: &str, cursor: &WatcherCursor) -> bool {
+    let recorded = library
+        .sources
+        .iter()
+        .any(|s| s.slug == slug && s.files > 0 && s.pending == 0);
+    recorded && cursor.passed().is_some()
 }
 
 /// Mark one book's markdown as changed, so the daemon's watcher reindexes exactly
@@ -346,19 +381,20 @@ impl WatcherCursor {
         }
     }
 
+    /// The report of the first pass that ended after this cursor, if there is one.
+    fn passed(&self) -> Option<String> {
+        crate::daemon::watcher_pass_since(&self.dir, self.offset)
+    }
+
     /// Block until the watcher reports a completed pass after this cursor, or
     /// until `timeout`.
     ///
     /// Waits on the *log* rather than on a chunk count, because a reindexed book
-    /// ends with the same number of files it started with —
-    /// [`await_watcher`]'s signal is already satisfied before the pass begins and
-    /// would return instantly. Two signals, deliberately: they answer different
-    /// questions, and collapsing them into one enum would only make both callers
-    /// unpack it again.
+    /// ends with the same number of files it started with.
     pub fn await_pass(&self, timeout: Duration) -> Option<String> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(line) = crate::daemon::watcher_pass_since(&self.dir, self.offset) {
+            if let Some(line) = self.passed() {
                 return Some(line);
             }
             if Instant::now() >= deadline {
@@ -515,6 +551,53 @@ mod tests {
         std::fs::write(dir.join("02-two.md"), "## Two (p. 9)\n\nbody\n").unwrap();
         std::fs::write(dir.join("book.json"), "{}").unwrap();
         root
+    }
+
+    /// `books add` restarts the daemon after this, and a restart before the end of
+    /// the pass loses the record of what was indexed.
+    #[test]
+    fn a_book_is_finished_when_it_is_recorded_and_the_pass_is_over() {
+        use std::io::Write;
+        const END: &str = "[WATCHER] Auto-reindexed: 2 new, 0 updated, 0 deleted\n";
+        let root = book_at("finished");
+        let mut log = std::fs::File::create(root.join("daemon.log")).unwrap();
+        log.write_all(END.as_bytes()).unwrap(); // an earlier pass
+        let cursor = WatcherCursor::here(&root);
+        let finished = || {
+            let library = crate::discover::scan(&root).unwrap();
+            book_finished(&library, "a-book", &cursor)
+        };
+
+        // Another book's pass ended; this one is not recorded yet.
+        log.write_all(END.as_bytes()).unwrap();
+        assert!(!finished());
+
+        let mut records = serde_json::Map::new();
+        for name in ["01-one.md", "02-two.md"] {
+            let path = root.join("sources/a-book").join(name);
+            let meta = std::fs::metadata(&path).unwrap();
+            let modified = chrono::DateTime::<chrono::Local>::from(meta.modified().unwrap());
+            records.insert(
+                name.into(),
+                json!({
+                    "source": path,
+                    "file_mtime": modified.format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
+                    "file_size": meta.len(),
+                }),
+            );
+        }
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(
+            root.join("data/index_metadata.json"),
+            Value::Object(records).to_string(),
+        )
+        .unwrap();
+        assert!(finished());
+
+        // Recorded, but its own pass has not reported its end.
+        let library = crate::discover::scan(&root).unwrap();
+        assert!(!book_finished(&library, "a-book", &WatcherCursor::here(&root)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The whole point: the file must look changed to `_unchanged_since_last_index`,

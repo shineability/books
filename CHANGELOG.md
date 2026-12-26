@@ -198,6 +198,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **`books add` no longer restarts the daemon in the middle of indexing.** It
+  restarted as soon as the new book's text was searchable, which was before the
+  daemon had recorded what it indexed, so the book had to be indexed again. It now
+  waits for the end of the pass. It also refuses to start while the daemon is
+  indexing by itself, and picks up files the daemon missed while starting instead
+  of waiting ten minutes and rebuilding everything.
+
 - **`books serve` on an empty library finishes on knowledge-rag 4.9 and later.**
   Those engines no longer log `Indexed N documents`, so the first build waited
   for a line that never came. `books` now asks the daemon's `get_reindex_status`

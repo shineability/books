@@ -265,8 +265,10 @@ fn add_cmd() -> Result<()> {
 
     // 3GB resident while indexing, and a job has been killed for memory pressure
     // here before. Starting a second one is not worth risking.
-    if job::running(library.index.port) {
-        anyhow::bail!("an index job is already running — wait for it to finish");
+    // The restart below would also cut off a pass the watcher started by itself, and
+    // the daemon does not report that one as a job.
+    if library.index.indexing || job::running(library.index.port) {
+        anyhow::bail!("the daemon is already indexing — wait for it to finish");
     }
 
     println!("measuring {} ...", pdf.display());
@@ -320,16 +322,14 @@ fn add_cmd() -> Result<()> {
     }
 
     // The daemon indexes what appears under sources/ by itself. Nothing here
-    // sends it the book — see `job::await_watcher` for why the tools that look
-    // like they would are the wrong ones.
-    let files = report.files;
-    println!("  waiting for the daemon to index {files} files ...");
-    let seen = job::await_watcher(&root, &profile.slug, files, WATCH_WAIT);
-    if seen < files {
-        println!("  the daemon indexed {seen} of {files} — rebuilding to be sure");
+    // sends it the book — see `job::await_book` for why the tools that look like
+    // they would are the wrong ones.
+    println!("  waiting for the daemon to index {} ...", profile.slug);
+    if !job::await_book(&root, &profile.slug, WATCH_WAIT)? {
+        println!("  the daemon did not finish the book — rebuilding to be sure");
         return rebuild();
     }
-    println!("  {seen} files indexed, every other book left alone");
+    println!("  indexed, every other book left alone");
 
     // One restart, two reasons: the search side validates a category against a
     // list read at startup, so a brand-new one is rejected with `Invalid

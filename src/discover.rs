@@ -409,46 +409,6 @@ const LIVE_CHUNKS: &str = r"
      WHERE c.name NOT LIKE '%\_\_staging\_%' ESCAPE '\'
 ";
 
-/// How many of one book's files the live index has seen.
-///
-/// `books add` polls this: the daemon's own watcher is what indexes a newly
-/// converted book — `[WATCHER] Auto-reindexed: 4 new` — so the command's job is
-/// to write the files in the right order and then wait for the daemon to notice,
-/// not to index anything itself.
-pub fn indexed_file_count(root: &Path, slug: &str) -> usize {
-    let db = root.join("data/chroma_db/chroma.sqlite3");
-    let Ok(conn) = rusqlite::Connection::open(&db) else {
-        return 0;
-    };
-    // Counted in SQL rather than by pulling every path back and filtering. This is
-    // polled every 1.5s for up to ten minutes while `books add` waits for the
-    // watcher, and the whole-library form materialised a String per file per poll
-    // — 45 of them to keep the one that mattered.
-    let pattern = format!("%/sources/{}/%", like_escape(slug));
-    conn.query_row(INDEXED_FILES_UNDER, [pattern], |r| r.get::<_, i64>(0))
-        .map(|n| n.max(0) as usize)
-        .unwrap_or(0)
-}
-
-/// Neutralise LIKE's own wildcards so a slug is matched literally. Paired with
-/// `ESCAPE '\\'` in the query.
-fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-}
-
-/// How many distinct files one book has in every collection that is not staging.
-const INDEXED_FILES_UNDER: &str = r"
-    SELECT COUNT(DISTINCT m.string_value)
-      FROM embedding_metadata m
-      JOIN embeddings e ON e.id = m.id
-      JOIN segments s ON s.id = e.segment_id
-      JOIN collections c ON c.id = s.collection
-     WHERE m.key = 'source'
-       AND m.string_value IS NOT NULL
-       AND m.string_value LIKE ?1 ESCAPE '\'
-       AND c.name NOT LIKE '%\_\_staging\_%' ESCAPE '\'
-";
-
 /// Size of the BM25 corpus, from the last `BM25 index built with N documents`
 /// line in the daemon log. This is the only place the server reports it.
 fn last_bm25(log: &Path) -> Option<(usize, bool)> {
@@ -788,30 +748,6 @@ mod tests {
     fn re_embedding_unchanged_files_is_still_a_pass() {
         let log = format!("{START}[INDEX] Progress: 26/264 (9%) — 0 new, 0 skipped\n");
         assert_eq!(parse_pass(&log, false), (true, Some(9)));
-    }
-
-    /// `books add` waits on this count, so it must see one book and not its
-    /// neighbours — including a neighbour whose slug is a prefix of it.
-    #[test]
-    fn counts_one_book_out_of_the_index() {
-        let dir = indexed_root(
-            "count",
-            &[],
-            &["nes-book/01.md", "nes-book/02.md", "nes-book-notes/01.md", "ods/01.md"],
-            "/Users/x/books",
-        );
-        assert_eq!(indexed_file_count(&dir, "nes-book"), 2);
-        assert_eq!(indexed_file_count(&dir, "nes-book-notes"), 1);
-        assert_eq!(indexed_file_count(&dir, "absent"), 0);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// `_` is a LIKE wildcard. An unescaped slug would let one book count another.
-    #[test]
-    fn a_slug_is_matched_literally_not_as_a_pattern() {
-        let dir = indexed_root("like", &[], &["a-b/01.md", "a_b/01.md"], "/Users/x/books");
-        assert_eq!(indexed_file_count(&dir, "a_b"), 1);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The failure this function exists for: a book converted while the daemon
