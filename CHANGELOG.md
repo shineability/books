@@ -9,6 +9,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **The README shows how to tell every Claude session which books exist.** A
+  `SessionStart` hook prints `books catalog --summary`, so the list follows the
+  library. Without it Claude rarely thinks of searching the books. The README also
+  has the real clone address and says that the keepalive is for a Mac only.
+
 - **The screen shows which books are being indexed.** A book with new or changed
   files says `indexing` in the sidebar while the daemon works on it, or `2 waiting`
   when the daemon has not started, and the top line shows how far the pass is.

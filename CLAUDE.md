@@ -1,7 +1,7 @@
 # CLAUDE.md
 
-Guidance for Claude Code working in this repository. See `README.md` for what the
-tool does and how to use it; this file covers only how to work on it.
+Guidance for Claude Code working in this repository. See `README.md` and `docs/` for
+what the tool does and how to use it; this file covers only how to work on it.
 
 ## Changelog entries ship with the change
 
@@ -33,7 +33,7 @@ developer would write about the code.
 
 ```bash
 cargo test                  # Rust
-python3 bind/test_bind.py   # converter invariants, needs the NES PDF present
+python3 bind/test_bind.py   # converter invariants, mostly skipped without the NES PDF
 ```
 
 Both must pass before a commit. The converter tests assert what a *search* must be

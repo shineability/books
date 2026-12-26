@@ -14,7 +14,7 @@ _books() {
     'serve:start the daemon and wait until it is serving'
     'stop:stop the daemon'
     'restart:stop and start the daemon'
-    'add:convert a PDF and rebuild the index'
+    'add:convert a PDF and index it'
     'rebuild:delete the index and build it again'
     'reindex:reindex one book, or the whole library'
     'catalog:list every book with its category'

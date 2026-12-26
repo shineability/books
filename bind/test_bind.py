@@ -18,6 +18,12 @@ HERE = Path(__file__).parent
 PROFILE = Path.home() / "books/sources/nes-book/book.json"
 
 
+def book_available():
+    """Whether this machine has the one book the converter tests are written for."""
+    return PROFILE.is_file() and os.path.isfile(
+        os.path.expanduser(json.loads(PROFILE.read_text())["pdf"]))
+
+
 def convert_once():
     """Run the converter into a temp dir and return {filename: text}."""
     prof = json.loads(PROFILE.read_text())
@@ -40,8 +46,9 @@ class BindConverter(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        if not os.path.isfile(os.path.expanduser(json.loads(PROFILE.read_text())["pdf"])):
-            raise unittest.SkipTest("book PDF not available")
+        if not book_available():
+            raise unittest.SkipTest(
+                "needs the book \"Classic Game Programming on the NES\", added as nes-book")
         cls.md = convert_once()
 
     def test_produces_every_unit(self):
@@ -149,7 +156,9 @@ class ProfileLoading(unittest.TestCase):
             chapters=12, citation="pdf", segmentation="outline-unlabelled")
         try:
             tmp = tempfile.mkdtemp(prefix="bind-profile-")
-            profile = dict(profile, pdf=json.loads(PROFILE.read_text())["pdf"])
+            pdf = Path(tmp) / "book.pdf"
+            pdf.touch()  # derivation is stubbed, so nothing reads it
+            profile = dict(profile, pdf=str(pdf))
             path = Path(tmp) / "book.json"
             path.write_text(json.dumps(profile))
             bind.load_profile(str(path), xml_path="stubbed")

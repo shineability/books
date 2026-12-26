@@ -93,9 +93,9 @@ USAGE
   books stop              stop it
   books restart           stop and start it
   books add <book.pdf> [--yes]
-                          convert a PDF into ~/books/sources and rebuild the
-                          index. Prints the profile it measured and asks before
-                          writing. Converting a book is the whole of adding it:
+                          convert a PDF into ~/books/sources and index it.
+                          Prints the profile it measured and asks before writing.
+                          Converting a book is the whole of adding it:
                           the daemon indexes sources/ directly.
   books rebuild           delete the index and build it again from sources/.
                           Search is down while it runs and every book is
@@ -110,7 +110,7 @@ USAGE
                           no downtime, not less work: it re-embeds every book,
                           same as rebuild. Needs knowledge-rag 4.9 or later:
                           older engines fail it with `0 indexed, N errors`.
-                          See README.
+                          See docs/indexing.md.
   books catalog [--summary | --json]
                           list every indexed book with its category. --summary
                           adds what each book covers, from `summary` and
