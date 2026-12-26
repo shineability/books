@@ -7,6 +7,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- The project is now called `books-cli`. The command is still `books`, and links to the
+  old repository address keep working.
+
 ## [1.0.0] — 2026-12-26
 
 First stable release. `~/books` holds one search engine, a new Mac is set up in one
@@ -194,6 +199,6 @@ General-purpose converters are built for prose, and these are books about code.
 Docling remains the better tool for a prose-heavy, code-light book, and its
 layout analysis solves the figure-label issue listed under 1.0.0.
 
-[Unreleased]: https://github.com/shineability/books/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/shineability/books/compare/v0.1.0...v1.0.0
-[0.1.0]: https://github.com/shineability/books/releases/tag/v0.1.0
+[Unreleased]: https://github.com/shineability/books-cli/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/shineability/books-cli/compare/v0.1.0...v1.0.0
+[0.1.0]: https://github.com/shineability/books-cli/releases/tag/v0.1.0

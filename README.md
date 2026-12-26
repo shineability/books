@@ -1,8 +1,8 @@
-# books
+# books-cli
 
-Make your PDF books searchable for Claude Code.
+Local RAG for your PDF books: make them searchable for Claude Code and other AI tools.
 
-`books` turns a PDF into clean Markdown and keeps a local search engine running over
+The `books` command turns a PDF into clean Markdown and keeps a local search engine running over
 all your books. Claude searches them while you work, and can name the page an answer
 comes from. The books and the index stay on your Mac. Claude receives only the
 passages it finds.
@@ -35,7 +35,7 @@ passages it finds.
 
 ```bash
 brew install poppler python@3.12
-git clone https://github.com/shineability/books.git ~/Sites/books
+git clone https://github.com/shineability/books-cli.git ~/Sites/books
 cd ~/Sites/books
 ./setup.sh
 ```
@@ -49,6 +49,8 @@ Add your first book and tell Claude Code where to search:
 books add ~/path/to/book.pdf
 claude mcp add --transport http --scope user knowledge-rag http://127.0.0.1:8801/mcp
 ```
+
+Other tools that support MCP over HTTP should work too, but only Claude Code is tested.
 
 Not on a Mac, or rather install by hand? See [**Installing**](docs/install.md).
 

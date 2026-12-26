@@ -41,7 +41,7 @@ touching your library.
 Install the program, and make sure `~/.cargo/bin` is on your `PATH`:
 
 ```bash
-git clone https://github.com/shineability/books.git ~/Sites/books
+git clone https://github.com/shineability/books-cli.git ~/Sites/books
 cd ~/Sites/books
 cargo install --path .
 ```
